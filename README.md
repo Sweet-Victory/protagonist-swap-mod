@@ -4,6 +4,8 @@ Play the game with a **side character in place of Lucia or Jason**: their own fa
 
 It is **one file you drop in**. It works with the **official Darner** and with **CNF** (larp), and has its own menu on **F5**.
 
+![Vicki and Raul in a story scene, with the mod's F5 menu open](images/vicki-and-raul-story-scene.jpg)
+
 **Works with:** the Xbox version of the game, **1.0.2.1** only. No game files are included; you need your own copy.
 
 **CNF** is a separate project; get it and its source code at https://github.com/gamingwithhomie/larp
@@ -19,6 +21,15 @@ It is **one file you drop in**. It works with the **official Darner** and with *
 | | Brian Heder |
 
 Each character comes with their own outfits ("looks"), from 9 for Mandy to 45 for Cal and Raul. Lucia and Jason are set separately, and either can stay as themselves.
+
+## Screenshots
+
+All taken in the game with the mod, in its own story scenes and gameplay.
+
+| | |
+|---|---|
+| ![Raul in place of Jason, in gameplay](images/raul-gameplay.jpg) | ![Raul and Vicki in the open world, with the F5 menu open](images/raul-and-vicki-open-world.jpg) |
+| Raul in place of Jason, in gameplay | Raul and Vicki in the open world, with the F5 menu |
 
 ## Install
 
