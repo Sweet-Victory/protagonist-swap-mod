@@ -1,0 +1,1 @@
+Source of the Protagonist Swap Mod alpha 1.0 (the DLL; its log calls itself Protagonist Swap alpha 1.0). Build: cargo build --release (Rust, windows-sys 0.61.2 only). The output target\release\protagonist_swap.dll is the mod: protagonist-swap.dll for Darner's mods folder, winmm.dll for CNL. GPL-3.0-or-later.
