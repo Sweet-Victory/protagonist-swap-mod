@@ -1,4 +1,4 @@
-# Protagonist Swap Mod — Alpha 1.2
+# Protagonist Swap Mod — Alpha 1.3
 
 Play the game with a **side character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
 
@@ -33,7 +33,7 @@ All taken in the game with the mod, in its own story scenes and gameplay.
 
 ## Install
 
-Download `ProtagonistSwapMod-alpha1.2.zip` from the Releases page and **unzip the whole thing**.
+Download `ProtagonistSwapMod-alpha1.3.zip` from the Releases page and **unzip the whole thing**.
 
 **CNF (larp):** drag your CNF folder onto **`Install for CNF.cmd`**. (Or double-click it and paste the folder's path.)
 
@@ -41,7 +41,7 @@ Download `ProtagonistSwapMod-alpha1.2.zip` from the Releases page and **unzip th
 
 Windows may ask whether to run a file that came from the internet: choose Run. Each installer only copies the mod file to the right place and tells you where it put it. They are plain text; open them in Notepad to see what they do.
 
-**Updating from alpha 1.0 or 1.1:** install the same way; the new file replaces the old one, and your settings and saves carry over.
+**Updating from an earlier alpha:** install the same way; the new file replaces the old one, and your settings and saves carry over.
 
 <details>
 <summary>Installing by hand</summary>
@@ -71,6 +71,14 @@ Good to know:
 - **The pictures on the character selection screen** follow a change of character at the next load.
 - **Fullscreen on CNF:** press **Alt + Enter** in the game window. The menu shows over it.
 
+## Swap places
+
+Without it, a scene with the character you play as shows them twice: you, and the game's own. Set **Swap places** to **ON** in F5 and the game's own one is shown as Lucia (or Jason) instead. Play as Mandy, and Mandy's place in the story is taken by Lucia.
+
+- It shows the next time the game brings that character in: load a save, or reach the next scene with them.
+- The stand-in wears Lucia's or Jason's default outfit.
+- Voices stay as they are.
+
 ## The F5 menu
 
 Up/Down choose a row, Left/Right (or Enter / A) change it, F5 closes it. While the menu is open the game does not see those keys.
@@ -79,6 +87,7 @@ Up/Down choose a row, Left/Right (or Enter / A) change it, F5 closes it. While t
 - **Lucia plays as** / **Jason plays as**: the character, or herself / himself. Both start as themselves.
 - **The outfit row**, named after the character you picked (**Vicki's outfit**, **Raul's outfit**): that character's own outfit, from 0. Picking one keeps it.
 - **Lucia's wardrobe** / **Jason's wardrobe**: **ON (game's clothes)** or **OFF (keeps the outfit)**. ON is the default.
+- **Swap places**: **ON (no doubles)** or **OFF**. ON, the character you play as is shown as Lucia or Jason wherever the game has them, so the two really trade places. OFF is the default.
 
 Your choices are kept in `protagonist-swap.ini` next to the mod file and apply again at the next start.
 
@@ -93,6 +102,11 @@ A save made as another character keeps that character's clothes as the protagoni
 - Not every outfit of every character has been checked; some may look odd.
 - On CNF, a **PlayStation controller's** D-pad still reaches the game while the menu is open (CNF reads those pads its own way). Xbox pads and the keyboard are fine.
 - On Darner in **exclusive fullscreen** the menu may not show; windowed or borderless is fine.
+- **Swap places** is new: seen working with Vicki and Mandy in place of Lucia. Jason's side works the same way but has not been played yet.
+
+## New in alpha 1.3
+
+- **Swap places:** a new switch in F5. The character you play as is shown as Lucia or Jason wherever the game has them, so scenes no longer show the same character twice. (Thanks to 5L4Y3R for asking.)
 
 ## New in alpha 1.2
 

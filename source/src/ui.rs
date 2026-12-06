@@ -38,7 +38,7 @@ pub fn is_open() -> bool {
     OPEN.load(Relaxed)
 }
 
-const ROWS: usize = 7;
+const ROWS: usize = 8;
 const WIDTH: i32 = 560;
 const ROW_H: i32 = 34;
 const TOP: i32 = 58;
@@ -91,7 +91,10 @@ fn row_text(row: usize) -> (String, String) {
         3 => ("Lucia's wardrobe".into(), wardrobe_text(0)),
         4 => ("Jason plays as".into(), character_text(1)),
         5 => (look_name(1), look_text(1)),
-        _ => ("Jason's wardrobe".into(), wardrobe_text(1)),
+        6 => ("Jason's wardrobe".into(), wardrobe_text(1)),
+        // On, the character a lead plays as is shown as that lead wherever the game has them,
+        // so that no scene shows the same character twice.
+        _ => ("Swap places".into(), if settings::swap_places() { "ON  (no doubles)".into() } else { "OFF".into() }),
     }
 }
 
@@ -135,10 +138,14 @@ fn change(row: usize, step: i32) {
             settings::set_wardrobe(0, w);
             crate::log(&format!("menu: Lucia's wardrobe {}", if w == Wardrobe::Off { "OFF" } else { "ON" }));
         }
-        _ => {
+        6 => {
             let w = if settings::wardrobe(1) == Wardrobe::Off { Wardrobe::On } else { Wardrobe::Off };
             settings::set_wardrobe(1, w);
             crate::log(&format!("menu: Jason's wardrobe {w:?}"));
+        }
+        _ => {
+            settings::set_swap_places(!settings::swap_places());
+            crate::log(&format!("menu: swap places {}", if settings::swap_places() { "ON" } else { "OFF" }));
         }
     }
 }

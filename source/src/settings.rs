@@ -54,6 +54,10 @@ static LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// Lucia herself does not), Jason's 1.
 static WARDROBE: [AtomicU8; LEADS] = [AtomicU8::new(2), AtomicU8::new(1)];
 static RESTORE: AtomicBool = AtomicBool::new(false);
+/// "Swap places" (alpha 1.3): the character a lead plays as is shown as that lead wherever the
+/// game has them, so that no scene shows the same character twice (off unless the file or the
+/// menu says on).
+static PLACES: AtomicBool = AtomicBool::new(false);
 /// Held while the file is read or written, so that a read never puts back what the menu has
 /// just changed.
 static FILE: Mutex<()> = Mutex::new(());
@@ -85,6 +89,11 @@ pub fn restore() -> bool {
     RESTORE.load(Relaxed)
 }
 
+/// Whether the character a lead plays as is shown as that lead (the two swap places).
+pub fn swap_places() -> bool {
+    PLACES.load(Relaxed)
+}
+
 const HEAD: &str = "\
 ; The Protagonist Swap mod (standalone DLL). Read again while the game runs.
 ; F5 in the game opens the menu, where all of these are set; its changes are written here.
@@ -93,6 +102,7 @@ const HEAD: &str = "\
 ; wardrobe: off (always the look above) or on (the game's wardrobe, barber and shops on Lucia).
 ; jason_wardrobe: off or on, the same for Jason.
 ; jason: jason (himself), cal, boobie, drequan, raul, brian.   jason_look: that character's outfit, from 0.
+; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
 ";
 
 pub fn file() -> Option<PathBuf> {
@@ -102,7 +112,7 @@ pub fn file() -> Option<PathBuf> {
 fn text_now() -> String {
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\n",
+        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\n",
         if restore() { "off" } else { "on" },
         character(0).id,
         look(0),
@@ -110,19 +120,21 @@ fn text_now() -> String {
         character(1).id,
         look(1),
         if wardrobe(1) == Wardrobe::Off { "off" } else { "on" },
+        if swap_places() { "on" } else { "off" },
     )
 }
 
 fn summary() -> String {
     format!(
-        "settings: mod {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}",
+        "settings: mod {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}",
         if restore() { "OFF" } else { "ON" },
         character(0).name,
         look(0),
         wardrobe(0),
         character(1).name,
         look(1),
-        wardrobe(1)
+        wardrobe(1),
+        if swap_places() { "ON" } else { "OFF" }
     )
 }
 
@@ -154,6 +166,7 @@ pub fn reload() -> Option<String> {
                 Relaxed,
             ),
             "jason_wardrobe" => WARDROBE[1].store(if matches!(v.as_str(), "off" | "0") { 0 } else { 1 }, Relaxed),
+            "swap_places" => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
             // `look` is alpha 4.0's name for Lucia's.
             "look" | "lucia_look" => {
                 if let Some(n) = number {
@@ -214,6 +227,12 @@ pub fn set_wardrobe(lead: usize, w: Wardrobe) {
         },
         Relaxed,
     );
+    save();
+}
+
+pub fn set_swap_places(on: bool) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    PLACES.store(on, Relaxed);
     save();
 }
 

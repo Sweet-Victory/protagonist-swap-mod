@@ -108,6 +108,13 @@ pub struct Lead {
     /// The character those bytes are of (its model key; 0: none taken yet), the hash its looks
     /// are filed under, how many looks it has, and how it stands ([`READY`], ...).
     other: AtomicU64,
+    /// That character's own model (number and record), for "swap places": peds of it are
+    /// dressed as the lead. `NO_MODEL` and 0 while no character is taken.
+    other_number: AtomicUsize,
+    other_record: AtomicUsize,
+    /// Cleared when a session starts: the lead's own look's files are then asked for again
+    /// for the character's model.
+    stand_in_asked: AtomicBool,
     filed: AtomicUsize,
     looks: AtomicUsize,
     status: AtomicUsize,
@@ -132,6 +139,9 @@ impl Lead {
             own_look: AtomicUsize::new(0),
             look: AtomicUsize::new(0),
             other: AtomicU64::new(0),
+            other_number: AtomicUsize::new(NO_MODEL as usize),
+            other_record: AtomicUsize::new(0),
+            stand_in_asked: AtomicBool::new(false),
             filed: AtomicUsize::new(0),
             looks: AtomicUsize::new(0),
             status: AtomicUsize::new(NOT_YET),
@@ -275,6 +285,8 @@ impl Lead {
     /// bytes, and has the game load that look's files for the lead's model.
     fn take(&self, key: u64) -> bool {
         let who = settings::character(self.index).name;
+        self.other_number.store(NO_MODEL as usize, Relaxed);
+        self.other_record.store(0, Relaxed);
         let Some(other) = lookup(key) else {
             self.looks.store(0, Relaxed);
             self.status.store(NOT_FOUND, Relaxed);
@@ -326,6 +338,9 @@ impl Lead {
         self.looks.store(count, Relaxed);
         // `loaded` is left as it is: the files are asked for again when the lead's ped is
         // built this session, as the built-in mod and alpha 4.0 did.
+        self.other_number.store(other.number as usize, Relaxed);
+        self.other_record.store(other.record, Relaxed);
+        self.stand_in_asked.store(false, Relaxed);
         self.status.store(READY, Relaxed);
         self.other.store(key, Relaxed);
         say(format_args!(
@@ -479,6 +494,46 @@ impl Lead {
         (filed as usize != self.filed.load(Relaxed)).then(|| self.look.load(Relaxed) as u64)
     }
 
+    /// "Swap places" (alpha 1.3): whether peds of the character this lead plays as are to be
+    /// shown as the lead. No side effects: the character is taken elsewhere. Seen working on
+    /// 2026-12-06 for Vicki (chapter 2) and Mandy (chapter 1), also while Jason was played:
+    /// the game built and dressed the character's ped in one of its ordinary looks, and with
+    /// the lead's own default look in its place the ped showed as Lucia.
+    fn played(&self) -> bool {
+        let key = settings::character(self.index).key;
+        settings::swap_places() && key != 0 && !settings::restore() && self.other.load(Relaxed) == key && self.status.load(Relaxed) == READY
+    }
+
+    /// "Swap places": the look to put on a ped of the character this lead plays as, in place of
+    /// `appearance`: the lead's own default look. Only one of a model's ordinary looks (kind 4)
+    /// is replaced, and never the lead's own look again; an outfit the game composed (kind 3)
+    /// and a single piece it adds (kind 1) are left as they are.
+    fn stand_in(&self, appearance: u64) -> Option<u64> {
+        let own = self.own_look.load(Relaxed) as u64;
+        if own == 0 || appearance < 0x1_0000 {
+            return None;
+        }
+        if mem::u8(appearance as usize + 8)? & 0xf != 4 || mem::u32(appearance as usize + 4)? == mem::u32(own as usize + 4)? {
+            return None;
+        }
+        Some(own)
+    }
+
+    /// "Swap places": has the game load the lead's own look's files for the character's model,
+    /// once a session.
+    fn stand_in_files(&self) {
+        let (number, own) = (self.other_number.load(Relaxed), self.own_look.load(Relaxed));
+        if number == NO_MODEL as usize || own == 0 || self.stand_in_asked.swap(true, Relaxed) {
+            return;
+        }
+        ask_files(number as u32, own);
+        say(format_args!(
+            "swap places: {}'s own look's files were asked for, for {}'s model {number}",
+            self.name,
+            settings::character(self.index).name
+        ));
+    }
+
     /// How many pieces of the look the lead wears `pieces` holds, and how many that look has.
     fn of_worn(&self, pieces: &[(u32, u32)]) -> (usize, usize) {
         match self.wearing_pieces.lock() {
@@ -498,6 +553,37 @@ impl Lead {
 /// The lead whose model record is `record`, if the game's map has that lead yet.
 fn lead_of_record(record: u64) -> Option<&'static Lead> {
     LEADS.iter().find(|l| l.known() && l.record.load(Relaxed) as u64 == record)
+}
+
+static PLACES_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// "Swap places": a ped of the character a lead plays as is dressed (`ped` its address) or built
+/// (`ped` 0): the appearance in `rdx` is replaced by the lead's own default look where
+/// [`Lead::stand_in`] says so. Every request is written down, the first 3000 of a run.
+fn swap_in(lead: &Lead, regs: &mut Regs, what: &str, ped: u64) {
+    let appearance = regs.rdx;
+    let stand_in = lead.stand_in(appearance);
+    if stand_in.is_some() {
+        lead.stand_in_files();
+    }
+    if PLACES_SAID.fetch_add(1, Relaxed) < 3000 {
+        let who = settings::character(lead.index).name;
+        if appearance < 0x1_0000 {
+            say(format_args!("swap places: a ped of {who}'s model is {what} with no look given: left as it is (ped {ped:#x})"));
+        } else {
+            say(format_args!(
+                "swap places: a ped of {who}'s model is {what} {} (look id {:#010x} filed {:#010x} kind {:#010x}; ped {ped:#x}; asked from game+{:#x})",
+                if stand_in.is_some() { format!("as {}, in {}'s own default look", lead.name, lead.name) } else { "in a look left as it is".to_string() },
+                mem::u32(appearance as usize).unwrap_or(0),
+                mem::u32(appearance as usize + 4).unwrap_or(0),
+                mem::u32(appearance as usize + 8).unwrap_or(0),
+                regs.ret.wrapping_sub(BASE.load(Relaxed) as u64)
+            ));
+        }
+    }
+    if let Some(own) = stand_in {
+        regs.rdx = own;
+    }
 }
 
 /// Whether `pieces` hold one of Lucia's own body parts.
@@ -624,7 +710,13 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
         return;
     }
     ready_early();
-    let Some(lead) = mem::u64(regs.rcx as usize + 0x20).and_then(lead_of_record) else {
+    let record = mem::u64(regs.rcx as usize + 0x20);
+    let Some(lead) = record.and_then(lead_of_record) else {
+        // "Swap places": a ped of the character a lead plays as.
+        if let Some(lead) = record.and_then(|r| LEADS.iter().find(|l| l.played() && r != 0 && l.other_record.load(Relaxed) as u64 == r)) {
+            let ped = regs.rcx;
+            swap_in(lead, regs, "dressed", ped);
+        }
         return;
     };
     let wearing = lead.wearing();
@@ -687,6 +779,10 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
     ready_early();
     let number = (regs.rcx as u32 & NO_MODEL) as usize;
     let Some(lead) = LEADS.iter().find(|l| l.known() && l.number.load(Relaxed) == number) else {
+        // "Swap places": a ped of the character a lead plays as.
+        if let Some(lead) = LEADS.iter().find(|l| l.played() && number != NO_MODEL as usize && l.other_number.load(Relaxed) == number) {
+            swap_in(lead, regs, "built", 0);
+        }
         return;
     };
     let wearing = lead.wearing();
@@ -710,6 +806,11 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
             say(format_args!("{} wears: a session starts: the look's files are asked for", lead.name));
         }
         lead.loaded.store(false, Relaxed);
+        // "Swap places": the lead's own look for the character's model, asked for at once too.
+        lead.stand_in_asked.store(false, Relaxed);
+        if lead.played() {
+            lead.stand_in_files();
+        }
     }
     if let Ok(mut last) = WEARS_LAST.lock() {
         *last = None;
