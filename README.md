@@ -6,6 +6,8 @@ It is **one file you drop in**. It works with the **official Darner** and with *
 
 **Works with:** the Xbox version of the game, **1.0.2.1** only. No game files are included; you need your own copy.
 
+**CNF** is a separate project; get it and its source code at https://github.com/gamingwithhomie/larp
+
 ## Who you can play as
 
 | In place of Lucia | In place of Jason |
