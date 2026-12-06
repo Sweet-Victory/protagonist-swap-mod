@@ -2,7 +2,7 @@
 
 Play the game with a **side character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
 
-It is **one file you drop in**. It works with the **official Darner** and with **CNL** (larp), and has its own menu on **F5**.
+It is **one file you drop in**. It works with the **official Darner** and with **CNF** (larp), and has its own menu on **F5**.
 
 **Works with:** the Xbox version of the game, **1.0.2.1** only. No game files are included; you need your own copy.
 
@@ -28,11 +28,11 @@ Download `ProtagonistSwapMod-alpha1.0.zip` from the Releases page and unzip it.
 2. Copy `for-Darner\protagonist-swap.dll` into `mods`.
 3. Start Darner as usual.
 
-**CNL (larp):**
-1. Copy `for-CNL\winmm.dll` into CNL's `bin` folder, next to `larp.exe`.
-2. Start CNL as usual (`series-x.cmd` or `series-s.cmd`).
+**CNF (larp):**
+1. Copy `for-CNF\winmm.dll` into CNF's `bin` folder, next to `larp.exe`.
+2. Start CNF as usual (`series-x.cmd` or `series-s.cmd`).
 
-Both files are the same mod; for CNL it has to be named `winmm.dll`.
+Both files are the same mod; for CNF it has to be named `winmm.dll`.
 
 Do **not** use it together with The Vicky Mod (`vicky-swap.dll`, its `winmm.dll`, or the old `darner-vicky.exe` build), or together with Menyoo's "Wear Appearance Mode": they all change the protagonists' look in the same places.
 
@@ -61,7 +61,7 @@ A save made as another character keeps that character's clothes as the protagoni
 - Wardrobe items are lost after a relaunch, and the wardrobe needs a reload after changing character (see "Good to know"). Both are planned for a later update.
 - **Jason's side is newer and less tested than Lucia's.** In particular, going back to Jason himself after a save made as another character has had less testing than the same for Lucia.
 - Not every look of every character has been checked; some may look odd.
-- On CNL, a **PlayStation controller's** D-pad still reaches the game while the menu is open (CNL reads those pads its own way). Xbox pads and the keyboard are fine.
+- On CNF, a **PlayStation controller's** D-pad still reaches the game while the menu is open (CNF reads those pads its own way). Xbox pads and the keyboard are fine.
 - In **exclusive fullscreen** the menu may not show; windowed or borderless is fine.
 
 ## Reporting a problem
