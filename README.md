@@ -1,4 +1,4 @@
-# Protagonist Swap Mod — Alpha 1.1
+# Protagonist Swap Mod — Alpha 1.2
 
 Play the game with a **side character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
 
@@ -20,7 +20,7 @@ It is **one file you drop in**. It works with the **official Darner** and with *
 | Roxy | Raul |
 | | Brian Heder |
 
-Each character comes with their own outfits ("looks"), from 9 for Mandy to 45 for Cal and Raul. Lucia and Jason are set separately, and either can stay as themselves.
+Each character comes with their own outfits, from 9 for Mandy to 45 for Cal and Raul. Lucia and Jason are set separately, and either can stay as themselves.
 
 ## Screenshots
 
@@ -33,13 +33,15 @@ All taken in the game with the mod, in its own story scenes and gameplay.
 
 ## Install
 
-Download `ProtagonistSwapMod-alpha1.1.zip` from the Releases page and **unzip the whole thing**.
+Download `ProtagonistSwapMod-alpha1.2.zip` from the Releases page and **unzip the whole thing**.
 
 **CNF (larp):** drag your CNF folder onto **`Install for CNF.cmd`**. (Or double-click it and paste the folder's path.)
 
 **Darner (official `darner.exe`):** double-click **`Install for Darner.cmd`**.
 
 Windows may ask whether to run a file that came from the internet: choose Run. Each installer only copies the mod file to the right place and tells you where it put it. They are plain text; open them in Notepad to see what they do.
+
+**Updating from alpha 1.0 or 1.1:** install the same way; the new file replaces the old one, and your settings and saves carry over.
 
 <details>
 <summary>Installing by hand</summary>
@@ -57,9 +59,9 @@ Do **not** use it together with The Vicky Mod (`vicky-swap.dll`, its `winmm.dll`
 
 1. **Start the game and load your save.**
 2. **Press F5** (Xbox controller: RB + D-pad Right) and choose who **Lucia plays as** and who **Jason plays as**. They change at once.
-3. **Save the game, then load that save once.** After a change of character, the game's wardrobe only works on the new character after one load. You don't need to restart the game.
+3. **Save the game, then load that save once.** After a change of character, the game's wardrobe only works on the new character after one load. You don't need to restart the game. The character and their own outfits in F5 work at once; only the game's wardrobe, shops and body armour need this.
 4. **Dress them.** There are two ways, and the one you used last is the one that counts:
-   - **One of the character's own looks:** change **Look** in F5. That look is kept, through saves and restarts. The Wardrobe row switches itself to **OFF (keeps the look)**.
+   - **One of the character's own outfits:** change the **outfit** row in F5 (it is named after the character, for example **Raul's outfit**). That outfit is kept, through saves and restarts. The Wardrobe row switches itself to **OFF (keeps the outfit)**.
    - **The game's wardrobe:** set **Wardrobe** to **ON (game's clothes)** in F5, then use the in-game wardrobe and shops as usual. The character wears those clothes on their own body.
 5. **To keep an outfit, save it as an outfit at the in-game wardrobe**, then save the game. A hat or glasses you only put on from the quick menu is dropped by the game itself when you quit; that is how the game works, with or without the mod.
 
@@ -75,8 +77,8 @@ Up/Down choose a row, Left/Right (or Enter / A) change it, F5 closes it. While t
 
 - **Mod**: ON, or OFF (Lucia and Jason as the game has them).
 - **Lucia plays as** / **Jason plays as**: the character, or herself / himself. Both start as themselves.
-- **Lucia's look** / **Jason's look**: that character's outfit, from 0. Picking one keeps it.
-- **Lucia's wardrobe** / **Jason's wardrobe**: **ON (game's clothes)** or **OFF (keeps the look)**. ON is the default.
+- **The outfit row**, named after the character you picked (**Vicki's outfit**, **Raul's outfit**): that character's own outfit, from 0. Picking one keeps it.
+- **Lucia's wardrobe** / **Jason's wardrobe**: **ON (game's clothes)** or **OFF (keeps the outfit)**. ON is the default.
 
 Your choices are kept in `protagonist-swap.ini` next to the mod file and apply again at the next start.
 
@@ -86,11 +88,16 @@ A save made as another character keeps that character's clothes as the protagoni
 
 ## Known issues
 
-- **After changing character, the wardrobe needs one save and load** before it applies outfits to the new character (step 3 above). Without it, the wardrobe shows the outfit but does not put it on.
+- **After changing character, the wardrobe needs one save and load** before it applies outfits to the new character (step 3 above). Without it, the wardrobe shows the outfit but does not put it on, and body armour does not show on the character.
 - **Jason's side is newer and less tested than Lucia's.**
-- Not every look of every character has been checked; some may look odd.
+- Not every outfit of every character has been checked; some may look odd.
 - On CNF, a **PlayStation controller's** D-pad still reaches the game while the menu is open (CNF reads those pads its own way). Xbox pads and the keyboard are fine.
 - On Darner in **exclusive fullscreen** the menu may not show; windowed or borderless is fine.
+
+## New in alpha 1.2
+
+- **Fixed: taking out the stash bag put the character back in their default clothes and hair**, and the bag's straps did not show. The outfit you chose at the wardrobe now stays on. The same fix covers other gear the game adds on top of an outfit, such as the parachute.
+- **The outfit row in F5 is named after the character** you play as ("Raul's outfit" instead of "Jason's look").
 
 ## New in alpha 1.1
 

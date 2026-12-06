@@ -458,6 +458,24 @@ impl Lead {
                 }
             }
         }
+        // A look of kind 1 is one piece the game adds on top of what the ped wears, not an
+        // outfit: its id and filed hash are the piece's component and variant (read on
+        // 2026-12-06: c23382aa:79928467 and ee2e4ae4:79928467 while a stash bag was carried,
+        // asked for some ten times a second; b991af9e:44e21c90 after a grenade, 2026-12-02).
+        // It is left to the game. Every version up to alpha 1.1 put the whole worn look in its
+        // place: the bag's straps did not show, and a lead in an outfit of the game's wardrobe
+        // was back in the character's plain look and hair ("picking up a bag or using
+        // parachute/body armour causes the clothes to change back", reported 2026-12-06).
+        if mem::u8(appearance as usize + 8).is_some_and(|k| k & 0xf == 1) {
+            let id = mem::u32(appearance as usize).unwrap_or(0);
+            if let Ok(mut said) = GUARDED.lock() {
+                if !said.contains(&(id, filed)) && said.len() < 4096 {
+                    said.push((id, filed));
+                    say(format_args!("{} wears: a piece the game adds by itself ({id:08x}:{filed:08x}, a look of kind 1) is left to the game", self.name));
+                }
+            }
+            return None;
+        }
         (filed as usize != self.filed.load(Relaxed)).then(|| self.look.load(Relaxed) as u64)
     }
 

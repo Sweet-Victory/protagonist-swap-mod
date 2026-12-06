@@ -74,22 +74,31 @@ fn look_text(lead: usize) -> String {
     }
 }
 
-fn row_text(row: usize) -> (&'static str, String) {
+/// The name of the look row: the character's own outfits are what it picks from, so it is named
+/// after the character ("Raul's outfit"), not after the lead ("Jason's look" read as Jason's own
+/// clothes, 2026-12-06).
+fn look_name(lead: usize) -> String {
+    let c = settings::character(lead);
+    let who = if c.key == 0 { ["Lucia", "Jason"][lead] } else { c.name };
+    format!("{who}'s outfit")
+}
+
+fn row_text(row: usize) -> (String, String) {
     match row {
-        0 => ("Mod", if settings::restore() { "OFF".into() } else { "ON".into() }),
-        1 => ("Lucia plays as", character_text(0)),
-        2 => ("Lucia's look", look_text(0)),
-        3 => ("Lucia's wardrobe", wardrobe_text(0)),
-        4 => ("Jason plays as", character_text(1)),
-        5 => ("Jason's look", look_text(1)),
-        _ => ("Jason's wardrobe", wardrobe_text(1)),
+        0 => ("Mod".into(), if settings::restore() { "OFF".into() } else { "ON".into() }),
+        1 => ("Lucia plays as".into(), character_text(0)),
+        2 => (look_name(0), look_text(0)),
+        3 => ("Lucia's wardrobe".into(), wardrobe_text(0)),
+        4 => ("Jason plays as".into(), character_text(1)),
+        5 => (look_name(1), look_text(1)),
+        _ => ("Jason's wardrobe".into(), wardrobe_text(1)),
     }
 }
 
-/// The wardrobe row says what each setting does to the look above it: off, the look picked is
-/// kept as it is; on, the game's own clothes go over it.
+/// The wardrobe row says what each setting does to the outfit above it: off, the outfit picked
+/// is kept as it is; on, the game's own clothes go over it.
 fn wardrobe_text(lead: usize) -> String {
-    if settings::wardrobe(lead) == Wardrobe::Off { "OFF  (keeps the look)".into() } else { "ON  (game's clothes)".into() }
+    if settings::wardrobe(lead) == Wardrobe::Off { "OFF  (keeps the outfit)".into() } else { "ON  (game's clothes)".into() }
 }
 
 /// Left (-1) or right (+1) on a row.
@@ -168,7 +177,7 @@ unsafe fn paint(hwnd: HWND) {
         }
         let (name, value) = row_text(row);
         let c = if row == selected { rgb(255, 255, 255) } else { rgb(190, 190, 200) };
-        text(20, y, name, c, normal);
+        text(20, y, &name, c, normal);
         text(VALUE_X, y, &format!("<  {value}  >"), c, normal);
     }
     text(16, HEIGHT - 52, "Up/Down: choose   Left/Right or Enter: change", rgb(150, 150, 160), small);
