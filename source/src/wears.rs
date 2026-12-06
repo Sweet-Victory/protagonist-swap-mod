@@ -324,7 +324,8 @@ impl Lead {
         self.note_pieces(look, who);
         self.filed.store(filed as usize, Relaxed);
         self.looks.store(count, Relaxed);
-        self.loaded.store(true, Relaxed);
+        // `loaded` is left as it is: the files are asked for again when the lead's ped is
+        // built this session, as the built-in mod and alpha 4.0 did.
         self.status.store(READY, Relaxed);
         self.other.store(key, Relaxed);
         say(format_args!(
@@ -429,11 +430,13 @@ impl Lead {
                 // (seen 2026-12-05: 20 to 23 pieces, drawn as floating clothes). It is not let
                 // through; the worn look is put on in its place.
                 let (held, of) = pieces.as_ref().map_or((0, 0), |p| self.of_worn(p));
-                // Three quarters since 0.6.2, not half: a save made as the character worn gives
-                // back that character's clothes without the body, 21 of Vicki's 35 pieces and
-                // 15 of Raul's 26 (2026-12-05, drawn invisible); the outfits that showed whole
-                // held 28 or all 35 of 35.
-                let bodiless = pieces.is_some() && of > 0 && !hers && held * 4 < of * 3;
+                // Two thirds since alpha 1.1 (0.6.2 had three quarters, 0.5.1 a half). Every
+                // outfit seen without a body held 60% of the worn look's pieces or fewer (21 of
+                // Vicki's 35, 15 of Raul's 26), every whole one 77% or more (27 of 35, with the
+                // save's clothes in place of some of hers): two thirds leaves room both ways.
+                // With the files asked for early (`ready_early`) the game should no longer
+                // hand such an outfit over at a load at all; this stays for what is left.
+                let bodiless = pieces.is_some() && of > 0 && !hers && held * 3 < of * 2;
                 let through = match mode {
                     Wardrobe::On => !bodiless,
                     _ => !hers && !bodiless,
@@ -575,12 +578,34 @@ fn wears_said(lead: &Lead, what: &str, appearance: u64, ped: u64, asker: u64) {
     ));
 }
 
+/// The characters the leads wear are taken, and their looks' files asked for, at the first
+/// request to dress or build ANY ped, not only one of a lead's own model. The built-in mod and
+/// alpha 4.0 did so (their `wears_ready` ran before the ped was looked at); 0.5.0 to alpha 1.0
+/// took a character when the lead's own ped was first built, and the game then put the save's
+/// outfit together half a second later from a look not loaded yet: 13, then 20 of Vicki's 35
+/// pieces, no body, the wardrobe's things lost (own tests of 2026-12-05: the same save gave 37
+/// pieces under the built-in mod and alpha 4.0, 22 under alpha 1.0).
+fn ready_early() {
+    if settings::restore() {
+        return;
+    }
+    for lead in &LEADS {
+        let key = settings::character(lead.index).key;
+        // Only once both models are in the game's map: `take` gives a character up for good
+        // when it is not found.
+        if key != 0 && lead.other.load(Relaxed) != key && lead.known() && lookup(key).is_some() {
+            let _ = lead.wearing();
+        }
+    }
+}
+
 /// Entry of the routine that dresses a ped that exists: `rcx` the ped, `rdx` the appearance.
 unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
     if regs.rcx < 0x1_0000 {
         return;
     }
+    ready_early();
     let Some(lead) = mem::u64(regs.rcx as usize + 0x20).and_then(lead_of_record) else {
         return;
     };
@@ -619,8 +644,15 @@ unsafe extern "C" fn dress_called(regs: *mut Regs) {
     let Ok(mut last) = WEARS_LAST.lock() else {
         return;
     };
+    // Never an outfit the game put together itself (kind 3: the wardrobe's, a shop's, a
+    // save's). The filter was made for a look of kind 1 asked for 14 times a second without
+    // end (after a grenade, 2026-12-02). Answered "done" without the call, the game waits for
+    // an outfit that never comes: on 2026-12-05 one such answer in the wardrobe (as Mandy,
+    // 22:36:22) was followed by a load that never finished, and the same answer given on
+    // purpose in 0.5.6 left the quick menu dead.
+    let composed = look[8] & 0xf == 3;
     if let Some((before, when)) = last.as_ref() {
-        if *before == asked && now.duration_since(*when) < WEARS_RUN {
+        if !composed && *before == asked && now.duration_since(*when) < WEARS_RUN {
             regs.rax = 1;
             let n = WEARS_SKIPPED.fetch_add(1, Relaxed) + 1;
             if n == 1 || n % 1000 == 0 {
@@ -634,6 +666,7 @@ unsafe extern "C" fn dress_called(regs: *mut Regs) {
 /// Entry of the routine that builds a ped dressed: `ecx` the model number, `rdx` the appearance.
 unsafe extern "C" fn build_entered(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
+    ready_early();
     let number = (regs.rcx as u32 & NO_MODEL) as usize;
     let Some(lead) = LEADS.iter().find(|l| l.known() && l.number.load(Relaxed) == number) else {
         return;
@@ -652,6 +685,12 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
         return;
     }
     for lead in &LEADS {
+        // Asked for at once, and again when the lead's ped is built (`files_this_session`):
+        // the game puts the save's outfit together from what is loaded by then.
+        if lead.wearing() {
+            ask_files(lead.number.load(Relaxed) as u32, lead.look.load(Relaxed));
+            say(format_args!("{} wears: a session starts: the look's files are asked for", lead.name));
+        }
         lead.loaded.store(false, Relaxed);
     }
     if let Ok(mut last) = WEARS_LAST.lock() {

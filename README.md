@@ -1,4 +1,4 @@
-# Protagonist Swap Mod — Alpha 1.0
+# Protagonist Swap Mod — Alpha 1.1
 
 Play the game with a **side character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
 
@@ -20,49 +20,71 @@ Each character comes with their own outfits ("looks"), from 9 for Mandy to 45 fo
 
 ## Install
 
-Download `ProtagonistSwapMod-alpha1.0.zip` from the Releases page and unzip it.
+Download `ProtagonistSwapMod-alpha1.1.zip` from the Releases page and **unzip the whole thing**.
 
-**Darner (official `darner.exe`):**
-1. Open `%LOCALAPPDATA%\darner` (paste that into the Explorer address bar). Make a folder `mods` in it if there is none.
-   (If you start Darner with your own `DARNER_HOME`, the `mods` folder goes in that folder instead.)
-2. Copy `for-Darner\protagonist-swap.dll` into `mods`.
-3. Start Darner as usual.
+**CNF (larp):** drag your CNF folder onto **`Install for CNF.cmd`**. (Or double-click it and paste the folder's path.)
 
-**CNF (larp):**
-1. Copy `for-CNF\winmm.dll` into CNF's `bin` folder, next to `larp.exe`.
-2. Start CNF as usual (`series-x.cmd` or `series-s.cmd`).
+**Darner (official `darner.exe`):** double-click **`Install for Darner.cmd`**.
+
+Windows may ask whether to run a file that came from the internet: choose Run. Each installer only copies the mod file to the right place and tells you where it put it. They are plain text; open them in Notepad to see what they do.
+
+<details>
+<summary>Installing by hand</summary>
+
+**CNF:** copy `for-CNF\winmm.dll` into CNF's `bin` folder, next to `larp.exe`.
+
+**Darner:** open `%LOCALAPPDATA%\darner` (paste that into the Explorer address bar), make a folder named `mods` in it if there is none, and copy `for-Darner\protagonist-swap.dll` into `mods`. If you start Darner with your own `DARNER_HOME`, the `mods` folder goes in that folder instead.
 
 Both files are the same mod; for CNF it has to be named `winmm.dll`.
+</details>
 
 Do **not** use it together with The Vicky Mod (`vicky-swap.dll`, its `winmm.dll`, or the old `darner-vicky.exe` build), or together with Menyoo's "Wear Appearance Mode": they all change the protagonists' look in the same places.
 
-## In the game: F5
+## How to use it
 
-**F5** opens the menu (Xbox controller: **RB + D-pad Right**). Up/Down choose a row, Left/Right (or Enter / A) change it, F5 closes it.
+1. **Start the game and load your save.**
+2. **Press F5** (Xbox controller: RB + D-pad Right) and choose who **Lucia plays as** and who **Jason plays as**. They change at once.
+3. **Save the game, then load that save once.** After a change of character, the game's wardrobe only works on the new character after one load. You don't need to restart the game.
+4. **Dress them.** There are two ways, and the one you used last is the one that counts:
+   - **One of the character's own looks:** change **Look** in F5. That look is kept, through saves and restarts. The Wardrobe row switches itself to **OFF (keeps the look)**.
+   - **The game's wardrobe:** set **Wardrobe** to **ON (game's clothes)** in F5, then use the in-game wardrobe and shops as usual. The character wears those clothes on their own body.
+5. **To keep an outfit, save it as an outfit at the in-game wardrobe**, then save the game. A hat or glasses you only put on from the quick menu is dropped by the game itself when you quit; that is how the game works, with or without the mod.
+
+Good to know:
+
+- **Continue loads the autosave.** A manual save made just before quitting is not what Continue opens; pick it under Load Game.
+- **The pictures on the character selection screen** follow a change of character at the next load.
+- **Fullscreen on CNF:** press **Alt + Enter** in the game window. The menu shows over it.
+
+## The F5 menu
+
+Up/Down choose a row, Left/Right (or Enter / A) change it, F5 closes it. While the menu is open the game does not see those keys.
 
 - **Mod**: ON, or OFF (Lucia and Jason as the game has them).
 - **Lucia plays as** / **Jason plays as**: the character, or herself / himself. Both start as themselves.
-- **Lucia's look** / **Jason's look**: that character's outfit, from 0.
-- **Lucia's wardrobe** / **Jason's wardrobe**: ON (hats, glasses, the game's wardrobe and shops work on the character) or OFF (always exactly the look chosen above). ON is the default.
+- **Lucia's look** / **Jason's look**: that character's outfit, from 0. Picking one keeps it.
+- **Lucia's wardrobe** / **Jason's wardrobe**: **ON (game's clothes)** or **OFF (keeps the look)**. ON is the default.
 
-Changes apply at once. Your choices are kept in `protagonist-swap.ini` next to the mod file and apply again at the next start. While the menu is open the game does not see those keys.
-
-## Good to know
-
-- **Pick your characters, then load your save again** (or restart the game). The character shows at once, but the game's wardrobe only works on them after the next load.
-- **Hats, glasses and other wardrobe items are not kept when you close and relaunch the game.** The character always loads whole in the look you chose; put the items on again.
+Your choices are kept in `protagonist-swap.ini` next to the mod file and apply again at the next start.
 
 ## Removing the mod
 
-A save made as another character keeps that character's clothes as the protagonist's outfit. Before removing the mod: open the menu, set **Mod** to OFF, play as Lucia and as Jason once each so both show as themselves, **save the game**, quit. Then delete the mod file.
+A save made as another character keeps that character's clothes as the protagonist's outfit. Before removing the mod: open the menu, set **Mod** to OFF, save the game, load that save once, play as Lucia and as Jason once each so both show as themselves, **save again**, quit. Then delete the mod file.
 
 ## Known issues
 
-- Wardrobe items are lost after a relaunch, and the wardrobe needs a reload after changing character (see "Good to know"). Both are planned for a later update.
-- **Jason's side is newer and less tested than Lucia's.** In particular, going back to Jason himself after a save made as another character has had less testing than the same for Lucia.
+- **After changing character, the wardrobe needs one save and load** before it applies outfits to the new character (step 3 above). Without it, the wardrobe shows the outfit but does not put it on.
+- **Jason's side is newer and less tested than Lucia's.**
 - Not every look of every character has been checked; some may look odd.
 - On CNF, a **PlayStation controller's** D-pad still reaches the game while the menu is open (CNF reads those pads its own way). Xbox pads and the keyboard are fine.
-- In **exclusive fullscreen** the menu may not show; windowed or borderless is fine.
+- On Darner in **exclusive fullscreen** the menu may not show; windowed or borderless is fine.
+
+## New in alpha 1.1
+
+- **Fixed: characters loading invisible, or as floating clothes**, and the saved outfit coming back wrong after a load.
+- **Fixed: a load that never finished** after using the wardrobe.
+- **A look picked in F5 is now kept**, and the menu says what the Wardrobe setting does.
+- **One-click installers** for CNF and Darner.
 
 ## Reporting a problem
 

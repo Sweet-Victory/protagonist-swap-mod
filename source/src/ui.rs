@@ -79,11 +79,17 @@ fn row_text(row: usize) -> (&'static str, String) {
         0 => ("Mod", if settings::restore() { "OFF".into() } else { "ON".into() }),
         1 => ("Lucia plays as", character_text(0)),
         2 => ("Lucia's look", look_text(0)),
-        3 => ("Lucia's wardrobe", if settings::wardrobe(0) == Wardrobe::Off { "OFF".into() } else { "ON".into() }),
+        3 => ("Lucia's wardrobe", wardrobe_text(0)),
         4 => ("Jason plays as", character_text(1)),
         5 => ("Jason's look", look_text(1)),
-        _ => ("Jason's wardrobe", if settings::wardrobe(1) == Wardrobe::Off { "OFF".into() } else { "ON".into() }),
+        _ => ("Jason's wardrobe", wardrobe_text(1)),
     }
+}
+
+/// The wardrobe row says what each setting does to the look above it: off, the look picked is
+/// kept as it is; on, the game's own clothes go over it.
+fn wardrobe_text(lead: usize) -> String {
+    if settings::wardrobe(lead) == Wardrobe::Off { "OFF  (keeps the look)".into() } else { "ON  (game's clothes)".into() }
 }
 
 /// Left (-1) or right (+1) on a row.

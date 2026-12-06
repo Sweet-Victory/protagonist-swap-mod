@@ -183,9 +183,16 @@ pub fn reload() -> Option<String> {
 }
 
 /// The menu's changes: applied at once and written to the file, so the next start keeps them.
+///
+/// A look picked in the menu is kept: the lead's wardrobe goes off with it, so that the game's
+/// own outfit is not laid over the look the next time the game dresses the lead or a save is
+/// loaded (2026-12-05: outfit 12 picked with the wardrobe on was back under the save's clothes
+/// fifteen seconds later, and again after every load, while the menu still said 12). Turning
+/// the wardrobe on in the menu gives the clothes back to the game. The last of the two wins.
 pub fn set_look(lead: usize, n: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     LOOK[lead].store(n.min(63), Relaxed);
+    WARDROBE[lead].store(0, Relaxed);
     save();
 }
 
