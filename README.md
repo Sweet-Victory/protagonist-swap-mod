@@ -109,7 +109,7 @@ A save made as another character keeps that character's clothes as the protagoni
 ## New in alpha 1.4
 
 - **Fixed: Jason came back without a body** (only his clothes and hair showed) when you had played as another character, set him back to himself, and loaded a save. He now comes back whole.
-- **The mod now leaves the game completely alone until you pick a character.** This is aimed at a crash on the loading screen reported on some CNF builds right after installing. (Thanks to Gungus for the log.)
+- **Fixed: a crash on the loading screen on some CNF builds right after installing the mod**, before any character was chosen. The mod now leaves the game completely alone until you pick a character. (Thanks to Gungus for the log and for testing the fix.)
 
 ## New in alpha 1.3
 
