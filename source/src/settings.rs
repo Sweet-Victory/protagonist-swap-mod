@@ -58,6 +58,13 @@ static RESTORE: AtomicBool = AtomicBool::new(false);
 /// game has them, so that no scene shows the same character twice (off unless the file or the
 /// menu says on).
 static PLACES: AtomicBool = AtomicBool::new(false);
+/// Whether Lucia has ever played as another character with this settings file. Only then does
+/// the mod give her her own look back when she is herself again (`wears::Lead::worn`, "the way
+/// back"). Before alpha 1.3.1 that ran for everyone, also with nothing chosen yet: a report of
+/// 2026-12-06 (alpha 1.2 and 1.3, another build of the runtime, nobody chosen) crashed at every
+/// load right after the mod had read an outfit of Lucia's own with only her head in it, which
+/// that rule took for one made as another character.
+static SWAPPED: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
 /// Held while the file is read or written, so that a read never puts back what the menu has
 /// just changed.
 static FILE: Mutex<()> = Mutex::new(());
@@ -89,6 +96,11 @@ pub fn restore() -> bool {
     RESTORE.load(Relaxed)
 }
 
+/// Whether a lead has ever played as another character (see [`SWAPPED`]).
+pub fn swapped(lead: usize) -> bool {
+    SWAPPED[lead].load(Relaxed)
+}
+
 /// Whether the character a lead plays as is shown as that lead (the two swap places).
 pub fn swap_places() -> bool {
     PLACES.load(Relaxed)
@@ -103,6 +115,7 @@ const HEAD: &str = "\
 ; jason_wardrobe: off or on, the same for Jason.
 ; jason: jason (himself), cal, boobie, drequan, raul, brian.   jason_look: that character's outfit, from 0.
 ; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
+; lucia_was_swapped, jason_was_swapped: kept by the mod (yes once that lead has played as someone else: only then is their own look given back).
 ";
 
 pub fn file() -> Option<PathBuf> {
@@ -112,7 +125,7 @@ pub fn file() -> Option<PathBuf> {
 fn text_now() -> String {
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\n",
+        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\n",
         if restore() { "off" } else { "on" },
         character(0).id,
         look(0),
@@ -121,6 +134,8 @@ fn text_now() -> String {
         look(1),
         if wardrobe(1) == Wardrobe::Off { "off" } else { "on" },
         if swap_places() { "on" } else { "off" },
+        if swapped(0) { "yes" } else { "no" },
+        if swapped(1) { "yes" } else { "no" },
     )
 }
 
@@ -167,6 +182,17 @@ pub fn reload() -> Option<String> {
             ),
             "jason_wardrobe" => WARDROBE[1].store(if matches!(v.as_str(), "off" | "0") { 0 } else { 1 }, Relaxed),
             "swap_places" => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
+            "lucia_was_swapped" => {
+                // Never taken back by the file: once yes, yes.
+                if matches!(v.as_str(), "yes" | "on" | "1") {
+                    SWAPPED[0].store(true, Relaxed);
+                }
+            }
+            "jason_was_swapped" => {
+                if matches!(v.as_str(), "yes" | "on" | "1") {
+                    SWAPPED[1].store(true, Relaxed);
+                }
+            }
             // `look` is alpha 4.0's name for Lucia's.
             "look" | "lucia_look" => {
                 if let Some(n) = number {
@@ -189,6 +215,13 @@ pub fn reload() -> Option<String> {
                 }
             }
             _ => {}
+        }
+    }
+    // A file of an earlier version, or one written by hand, with a character for Lucia: she has
+    // played as someone else. Kept in the file from here on.
+    for lead in 0..LEADS {
+        if character(lead).key != 0 && !SWAPPED[lead].swap(true, Relaxed) {
+            save();
         }
     }
     let after = summary();
@@ -214,6 +247,9 @@ pub fn set_character(lead: usize, index: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     CHARACTER[lead].store(index.min(roster(lead).len() - 1), Relaxed);
     LOOK[lead].store(0, Relaxed);
+    if character(lead).key != 0 {
+        SWAPPED[lead].store(true, Relaxed);
+    }
     save();
 }
 

@@ -1,4 +1,4 @@
-# Protagonist Swap Mod — Alpha 1.3
+# Protagonist Swap Mod — Alpha 1.4
 
 Play the game with a **side character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
 
@@ -33,7 +33,7 @@ All taken in the game with the mod, in its own story scenes and gameplay.
 
 ## Install
 
-Download `ProtagonistSwapMod-alpha1.3.zip` from the Releases page and **unzip the whole thing**.
+Download `ProtagonistSwapMod-alpha1.4.zip` from the Releases page and **unzip the whole thing**.
 
 **CNF (larp):** drag your CNF folder onto **`Install for CNF.cmd`**. (Or double-click it and paste the folder's path.)
 
@@ -70,6 +70,7 @@ Good to know:
 - **Continue loads the autosave.** A manual save made just before quitting is not what Continue opens; pick it under Load Game.
 - **The pictures on the character selection screen** follow a change of character at the next load.
 - **Fullscreen on CNF:** press **Alt + Enter** in the game window. The menu shows over it.
+- **Going back to Lucia or Jason:** set them to herself or himself in F5. They come back in their default look; clothes and haircuts picked as the other character do not carry over, so dress them at the in-game wardrobe.
 
 ## Swap places
 
@@ -102,7 +103,13 @@ A save made as another character keeps that character's clothes as the protagoni
 - Not every outfit of every character has been checked; some may look odd.
 - On CNF, a **PlayStation controller's** D-pad still reaches the game while the menu is open (CNF reads those pads its own way). Xbox pads and the keyboard are fine.
 - On Darner in **exclusive fullscreen** the menu may not show; windowed or borderless is fine.
+- If you set Lucia or Jason back to themselves on an older version and they look wrong after updating: pick any character for them once in F5, then switch back.
 - **Swap places** is new: seen working with Vicki and Mandy in place of Lucia. Jason's side works the same way but has not been played yet.
+
+## New in alpha 1.4
+
+- **Fixed: Jason came back without a body** (only his clothes and hair showed) when you had played as another character, set him back to himself, and loaded a save. He now comes back whole.
+- **The mod now leaves the game completely alone until you pick a character.** This is aimed at a crash on the loading screen reported on some CNF builds right after installing. (Thanks to Gungus for the log.)
 
 ## New in alpha 1.3
 

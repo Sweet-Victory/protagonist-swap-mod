@@ -428,11 +428,52 @@ impl Lead {
         let filed = mem::u32(appearance as usize + 4)?;
         let composed = mem::u8(appearance as usize + 8).is_some_and(|k| k & 0xf == 3);
         if !self.wearing() {
-            // The way back, Lucia's only: a composed outfit that holds none of her own body
-            // (made while she wore another character) is replaced by her own default look.
+            // The way back. Lucia's: a composed outfit that holds none of her own body (made
+            // while she wore another character) is replaced by her own default look.
+            //
+            // Only once the lead has played as someone else (`settings::swapped`). Until then
+            // nothing is read and nothing replaced: the game also makes outfits of Lucia's own
+            // with only her head in them (20 of the 39 pieces of the whole one in the report of
+            // 2026-12-06), and those hold none of the body parts either. And never one whose
+            // pieces are all part of an outfit of hers seen this session with her body in it.
+            //
+            // Jason's (since alpha 1.4): he had none, and a save made while he played as Raul,
+            // loaded with Jason as himself, showed him invisible (2026-12-06: the outfit on
+            // record no longer fits him). There is no list of his body parts, so the outfit is
+            // weighed against his own default look.
             let own = self.own_look.load(Relaxed) as u64;
-            let hers = || look_pieces(appearance).map(|p| lucias_body(&p));
-            return (self.index == 0 && composed && own != 0 && hers() == Some(false)).then_some(own);
+            if !composed || own == 0 || !settings::swapped(self.index) {
+                return None;
+            }
+            let pieces = look_pieces(appearance)?;
+            if self.index == 0 {
+                if lucias_body(&pieces) || part_of_hers(&pieces) {
+                    return None;
+                }
+                return Some(own);
+            }
+            // Seen 2026-12-06 on the save itself: the outfit the game puts together for Jason
+            // as himself after he played as Raul holds 13 pieces, 7 of the 37 of his own default
+            // look: his hair and clothes with no body under them. The same guard as for a worn
+            // look: under two thirds of his own look's pieces, and his own default look is put
+            // on in its place.
+            let whole = look_pieces(own)?;
+            let held = whole.iter().filter(|p| pieces.contains(p)).count();
+            let bodiless = !whole.is_empty() && held * 3 < whole.len() * 2;
+            let id = mem::u32(appearance as usize).unwrap_or(0);
+            if let Ok(mut said) = GUARDED.lock() {
+                if !said.contains(&(id, filed)) && said.len() < 4096 {
+                    said.push((id, filed));
+                    say(format_args!(
+                        "{} wears: the game's outfit id {id:#010x} filed {filed:#010x} ({} pieces) holds {held} of his own default look's {}: {}",
+                        self.name,
+                        pieces.len(),
+                        whole.len(),
+                        if bodiless { "no body in it, his own default look is put on in its place" } else { "left as it is" }
+                    ));
+                }
+            }
+            return bodiless.then_some(own);
         }
         if composed {
             let mode = settings::wardrobe(self.index);
@@ -589,6 +630,15 @@ fn swap_in(lead: &Lead, regs: &mut Regs, what: &str, ped: u64) {
 /// Whether `pieces` hold one of Lucia's own body parts.
 fn lucias_body(pieces: &[(u32, u32)]) -> bool {
     pieces.iter().any(|(component, _)| LUCIA_BODY.contains(component))
+}
+
+/// Whether every one of `pieces` is in an outfit read this session that holds Lucia's own body:
+/// a part of her own outfit (her head alone, for one), not an outfit made as someone else.
+fn part_of_hers(pieces: &[(u32, u32)]) -> bool {
+    let Ok(seen) = PIECES_SEEN.lock() else {
+        return false;
+    };
+    seen.iter().any(|(_, whole)| whole.as_ref().is_some_and(|w| lucias_body(w) && pieces.iter().all(|p| w.contains(p))))
 }
 
 /// A look's pieces as text for the log: `component:wardrobe` in hex.
@@ -804,6 +854,12 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
         if lead.wearing() {
             ask_files(lead.number.load(Relaxed) as u32, lead.look.load(Relaxed));
             say(format_args!("{} wears: a session starts: the look's files are asked for", lead.name));
+        } else if settings::swapped(lead.index) && !settings::restore() && lead.known() && lead.own_look.load(Relaxed) != 0 {
+            // A lead who is themselves again after playing as someone else: their own look's
+            // files, asked for as early as a worn look's are, so that the game has them when it
+            // puts the save's outfit together.
+            ask_files(lead.number.load(Relaxed) as u32, lead.own_look.load(Relaxed));
+            say(format_args!("{} is themselves again: a session starts: their own look's files are asked for", lead.name));
         }
         lead.loaded.store(false, Relaxed);
         // "Swap places": the lead's own look for the character's model, asked for at once too.
