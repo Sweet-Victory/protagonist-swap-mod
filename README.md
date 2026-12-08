@@ -113,7 +113,7 @@ Lucia and Jason each have a card. Up/Down choose a row, Left/Right change it, F5
 | Choose | Enter | A |
 | Back without choosing | Esc | B |
 
-The characters you picked last are at the top, under **Recent**. A character the game gives no outfits is marked "Can't be worn". While the list is open the game sees no keys at all, so you can type.
+The characters you picked last are at the top, under **Recent**. A character the game gives no outfits is marked "Can't be worn". While the list is open the game sees no keys at all, so you can type. Moving the highlight shows that character on Lucia or Jason at once (after a moment's pause); **Enter** keeps it, **Esc** goes back without changing anything.
 
 Your choices are kept in `protagonist-swap.ini` next to the mod file and apply again at the next start.
 

@@ -153,12 +153,20 @@ static PLACES: AtomicBool = AtomicBool::new(false);
 /// load right after the mod had read an outfit of Lucia's own with only her head in it, which
 /// that rule took for one made as another character.
 static SWAPPED: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(false)];
+/// A character the picker is showing while its highlight moves, before it is chosen: the place
+/// in the lead's roster and the look. `NO_PREVIEW` means the settings themselves are shown.
+/// It is not written to the file, and the look before it is kept for going back.
+const NO_PREVIEW: usize = usize::MAX;
+static PREVIEW_AT: [AtomicUsize; LEADS] = [AtomicUsize::new(NO_PREVIEW), AtomicUsize::new(NO_PREVIEW)];
+static PREVIEW_LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// Held while the file is read or written, so that a read never puts back what the menu has
 /// just changed.
 static FILE: Mutex<()> = Mutex::new(());
 
 pub fn character_index(lead: usize) -> usize {
-    CHARACTER[lead].load(Relaxed).min(roster(lead).len() - 1)
+    let at = PREVIEW_AT[lead].load(Relaxed);
+    let at = if at == NO_PREVIEW { CHARACTER[lead].load(Relaxed) } else { at };
+    at.min(roster(lead).len() - 1)
 }
 
 pub fn character(lead: usize) -> &'static Character {
@@ -166,6 +174,36 @@ pub fn character(lead: usize) -> &'static Character {
 }
 
 pub fn look(lead: usize) -> usize {
+    if PREVIEW_AT[lead].load(Relaxed) == NO_PREVIEW { LOOK[lead].load(Relaxed) } else { PREVIEW_LOOK[lead].load(Relaxed) }
+}
+
+/// Shows a character in the picker before it is chosen: the game dresses the lead in it, but
+/// nothing is written. `look` 0 is the character's own first look; the lead as they were is
+/// `index` 0, or the lead's character as the file has them.
+pub fn preview(lead: usize, index: usize, look: usize) {
+    PREVIEW_LOOK[lead].store(look.min(63), Relaxed);
+    PREVIEW_AT[lead].store(index.min(roster(lead).len() - 1), Relaxed);
+}
+
+/// Ends a preview: the lead is shown as the settings have them again. Nothing is written.
+pub fn end_preview(lead: usize) {
+    PREVIEW_AT[lead].store(NO_PREVIEW, Relaxed);
+}
+
+/// Whether the picker is showing someone who has not been chosen.
+pub fn previewing(lead: usize) -> bool {
+    let at = PREVIEW_AT[lead].load(Relaxed);
+    at != NO_PREVIEW
+        && (at != CHARACTER[lead].load(Relaxed) || PREVIEW_LOOK[lead].load(Relaxed) != LOOK[lead].load(Relaxed))
+}
+
+/// The character the file has, whatever the picker is showing.
+fn saved_character(lead: usize) -> &'static Character {
+    &roster(lead)[CHARACTER[lead].load(Relaxed).min(roster(lead).len() - 1)]
+}
+
+/// The look the file has, whatever the picker is showing.
+fn saved_look(lead: usize) -> usize {
     LOOK[lead].load(Relaxed)
 }
 
@@ -217,11 +255,11 @@ fn text_now() -> String {
     format!(
         "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
         if restore() { "off" } else { "on" },
-        character(0).id,
-        look(0),
+        saved_character(0).id,
+        saved_look(0),
         if wardrobe(0) == Wardrobe::Off { "off" } else { "on" },
-        character(1).id,
-        look(1),
+        saved_character(1).id,
+        saved_look(1),
         if wardrobe(1) == Wardrobe::Off { "off" } else { "on" },
         if swap_places() { "on" } else { "off" },
         if swapped(0) { "yes" } else { "no" },
@@ -237,11 +275,11 @@ fn summary() -> String {
     format!(
         "settings: mod {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}",
         if restore() { "OFF" } else { "ON" },
-        character(0).name,
-        look(0),
+        saved_character(0).name,
+        saved_look(0),
         wardrobe(0),
-        character(1).name,
-        look(1),
+        saved_character(1).name,
+        saved_look(1),
         wardrobe(1),
         if swap_places() { "ON" } else { "OFF" }
     )
@@ -323,7 +361,7 @@ pub fn reload() -> Option<String> {
     // A file of an earlier version, or one written by hand, with a character for Lucia: she has
     // played as someone else. Kept in the file from here on.
     for lead in 0..LEADS {
-        if character(lead).key != 0 && !SWAPPED[lead].swap(true, Relaxed) {
+        if saved_character(lead).key != 0 && !SWAPPED[lead].swap(true, Relaxed) {
             save();
         }
     }
@@ -341,6 +379,7 @@ pub fn reload() -> Option<String> {
 pub fn set_look(lead: usize, n: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     LOOK[lead].store(n.min(63), Relaxed);
+    end_preview(lead);
     WARDROBE[lead].store(0, Relaxed);
     save();
 }
@@ -350,6 +389,7 @@ pub fn set_character(lead: usize, index: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     CHARACTER[lead].store(index.min(roster(lead).len() - 1), Relaxed);
     LOOK[lead].store(0, Relaxed);
+    end_preview(lead);
     if character(lead).key != 0 {
         SWAPPED[lead].store(true, Relaxed);
         let id = character(lead).id;

@@ -6,8 +6,10 @@
 //! Since alpha 1.5 it has two screens. The main one has a card for each lead: who they play as,
 //! and under it that character's outfit and the wardrobe switch; a third card holds what is for
 //! both. "Plays as" is changed in the picker (Enter or A): a list of every character, in groups,
-//! with a search that is typed into. Left and Right on "plays as" step through the lead and the
-//! main cast only. Keyboard, Xbox pad and the mouse wheel (in the picker) drive it.
+//! with a search that is typed into. The character under the picker's highlight is shown on the
+//! lead after a short pause; Enter or A takes it, Escape or B goes back. Left and Right on
+//! "plays as" step through the lead and the main cast only. Keyboard, Xbox pad and the mouse
+//! wheel (in the picker) drive it.
 //!
 //! How it looks was settled on a web mock-up of these two screens (mockup\before-after.html),
 //! reworked with unslop by Damir Sokolovsky (@heydamir, CC BY 4.0,
@@ -99,6 +101,10 @@ const PICK_TOP: i32 = HEAD_H + 12 + 36 + 4;
 const PICK_HEIGHT: i32 = PICK_TOP + PICK_ROWS as i32 * ROW_H + 4 + 44;
 /// The tallest the window gets (both cards open).
 const MOST_HEIGHT: i32 = 520;
+/// How long the picker's highlight stays still before the character it is on is shown: about a
+/// fifth of a second, so that stepping through the list does not dress the lead in every
+/// character it passes.
+const PREVIEW_DELAY: u64 = 12;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
@@ -117,6 +123,17 @@ enum Item {
     Body(usize),
     Places,
     Mod,
+}
+
+/// A picker showing a character before it is chosen: the lead, what to go back to, the row the
+/// highlight is on, when that row is to be shown, and what is shown now.
+struct Showing {
+    lead: usize,
+    original: usize,
+    original_look: usize,
+    want: usize,
+    due: u64,
+    shown: usize,
 }
 
 /// The items under a lead's "plays as": none while the lead is themselves; the body switch only
@@ -594,7 +611,7 @@ unsafe fn paint(hwnd: HWND) {
                     let name = if *i == 0 { ["Herself", "Himself"][lead] } else { roster[*i].name };
                     d.text(inner, At::Left, name, if is_here { TEXT } else { SECOND }, d.normal);
                     let meta = if *i == settings::character_index(lead) {
-                        "Playing now"
+                        if settings::previewing(lead) { "Preview" } else { "Playing now" }
                     } else if settings::other_kind(lead, *i) && settings::group(lead, *i) != Group::Other {
                         "Experimental"
                     } else {
@@ -797,6 +814,8 @@ pub fn run() {
     let mut shown = false;
     let mut frame = 0u64;
     let mut wheel_hook: *mut core::ffi::c_void = std::ptr::null_mut();
+    // The picker's temporary character, while its highlight moves.
+    let mut showing: Option<Showing> = None;
     // The height the window's round corners were last cut for.
     let mut cut_for = 0;
     loop {
@@ -854,6 +873,21 @@ pub fn run() {
             dirty = true;
         }
         if toggle {
+            // F5 closes the whole menu. If the picker is open, the row it is on stays, as a pick.
+            if let Some(s) = showing.take() {
+                if OPEN.load(Relaxed) && PICK.load(Relaxed) == s.lead + 1 {
+                    if s.want != s.original {
+                        settings::set_character(s.lead, s.want);
+                        crate::log(&format!(
+                            "menu: {} plays as {} (kept from the list)",
+                            lead_name(s.lead),
+                            settings::character(s.lead).name
+                        ));
+                    } else {
+                        settings::end_preview(s.lead);
+                    }
+                }
+            }
             let open = !OPEN.load(Relaxed);
             OPEN.store(open, Relaxed);
             PICK.store(0, Relaxed);
@@ -884,6 +918,15 @@ pub fn run() {
             }
             let all = lines(lead, &typed);
             let list = entries(&all);
+            if typed != before {
+                if let Some(s) = &mut showing {
+                    if s.lead == lead {
+                        // The list starts again at its first line: show that line after the pause.
+                        s.want = list.first().map_or(s.original, |e| e.1);
+                        s.due = frame + PREVIEW_DELAY;
+                    }
+                }
+            }
             let last = list.len().saturating_sub(1);
             let at = PICK_AT.load(Relaxed).min(last);
             let mut to = at as i64;
@@ -921,16 +964,35 @@ pub fn run() {
             let to = to.clamp(0, last as i64) as usize;
             if to != at {
                 PICK_AT.store(to, Relaxed);
+                if let Some(s) = &mut showing {
+                    if s.lead == lead {
+                        if let Some(&(_, i)) = list.get(to) {
+                            if i != s.want {
+                                s.want = i;
+                                s.due = frame + PREVIEW_DELAY;
+                            }
+                        }
+                    }
+                }
                 dirty = true;
             }
             if pressed[5] || pad_on(XINPUT_GAMEPAD_A) {
                 if let Some(&(_, i)) = list.get(to) {
-                    settings::set_character(lead, i);
-                    crate::log(&format!("menu: {} plays as {} (picked from the list)", lead_name(lead), settings::character(lead).name));
+                    // The character already chosen is left as it is (its own look kept); any
+                    // other is taken, which writes the settings.
+                    if !showing.as_ref().is_some_and(|s| i == s.original) {
+                        settings::set_character(lead, i);
+                        crate::log(&format!("menu: {} plays as {} (picked from the list)", lead_name(lead), settings::character(lead).name));
+                    }
                 }
+                settings::end_preview(lead);
+                showing = None;
                 PICK.store(0, Relaxed);
                 dirty = true;
             } else if more_pressed[0] || pad_on(XINPUT_GAMEPAD_B) {
+                if let Some(s) = showing.take() {
+                    settings::end_preview(s.lead);
+                }
                 PICK.store(0, Relaxed);
                 dirty = true;
             }
@@ -957,9 +1019,28 @@ pub fn run() {
             if pressed[5] || pad_on(XINPUT_GAMEPAD_A) {
                 // On "plays as": the picker. On anything else: the same as Right.
                 match item {
-                    Item::Plays(lead) => open_picker(lead),
+                    Item::Plays(lead) => {
+                        let (original, original_look) = (settings::character_index(lead), settings::look(lead));
+                        open_picker(lead);
+                        showing = Some(Showing { lead, original, original_look, want: original, due: frame, shown: original });
+                    }
                     _ => change(item, 1),
                 }
+                dirty = true;
+            }
+        }
+        // The picker shows the row its highlight is on, once the highlight has been still for a
+        // moment: stepping through the list does not dress the lead in every character it passes.
+        if let Some(s) = &mut showing {
+            if OPEN.load(Relaxed) && PICK.load(Relaxed) == s.lead + 1 && frame >= s.due && s.want != s.shown {
+                let look = if s.want == s.original { s.original_look } else { 0 };
+                settings::preview(s.lead, s.want, look);
+                s.shown = s.want;
+                crate::log(&format!(
+                    "menu: {} shows {} (not chosen yet)",
+                    lead_name(s.lead),
+                    settings::character(s.lead).name
+                ));
                 dirty = true;
             }
         }
