@@ -98,7 +98,7 @@ const PICK_ROWS: usize = 10;
 const PICK_TOP: i32 = HEAD_H + 12 + 36 + 4;
 const PICK_HEIGHT: i32 = PICK_TOP + PICK_ROWS as i32 * ROW_H + 4 + 44;
 /// The tallest the window gets (both cards open).
-const MOST_HEIGHT: i32 = 520;
+const MOST_HEIGHT: i32 = 720;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
@@ -115,6 +115,7 @@ enum Item {
     Outfit(usize),
     Wardrobe(usize),
     Body(usize),
+    Moves(usize),
     Places,
     Mod,
 }
@@ -124,12 +125,14 @@ enum Item {
 fn under(lead: usize) -> Vec<Item> {
     let key = settings::character(lead).key;
     if key == 0 {
-        return Vec::new();
+        // Alpha 2.1: a lead as themselves can still fight like the other lead.
+        return vec![Item::Moves(lead)];
     }
     let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead)];
     if settings::BODY_SWITCH && !settings::LEAD_KEYS.contains(&key) {
         list.push(Item::Body(lead));
     }
+    list.push(Item::Moves(lead));
     list
 }
 
@@ -224,6 +227,14 @@ fn item_text(item: Item) -> (&'static str, String) {
         }
         Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
         Item::Body(lead) => ("Body", if settings::body_theirs(lead) { "Theirs".into() } else { format!("{}'s own", lead_name(lead)) }),
+        Item::Moves(lead) => (
+            "Moves",
+            match settings::moves(lead) {
+                1 => format!("{}'s", lead_name(1 - lead)),
+                2 => "Theirs".into(),
+                _ => format!("{}'s", lead_name(lead)),
+            },
+        ),
         Item::Places => ("Swap places", on_off(settings::swap_places())),
         Item::Mod => ("Mod", on_off(!settings::restore())),
     }
@@ -246,11 +257,16 @@ fn item_help(item: Item) -> String {
         }
         Item::Body(lead) => {
             if settings::body_theirs(lead) {
-                "Experimental: their own skeleton, after a load; no voice or melee".into()
+                format!("{}'s own body, as {}; load a save to switch body", short_name(lead), lead_name(lead))
             } else {
                 format!("{}'s look on {}'s own skeleton", short_name(lead), lead_name(lead))
             }
         }
+        Item::Moves(lead) => match settings::moves(lead) {
+            1 => format!("Fights like {}; after a load", lead_name(1 - lead)),
+            2 => format!("Fights as {} does in the game; after a load", short_name(lead)),
+            _ => format!("Fights like {}; after a load", lead_name(lead)),
+        },
         Item::Places => {
             if settings::swap_places() {
                 "The game's own one appears as Lucia or Jason, so nobody is doubled".into()
@@ -294,6 +310,10 @@ fn change(item: Item, step: i32) {
         Item::Body(lead) => {
             settings::set_body(lead, !settings::body_theirs(lead));
             crate::log(&format!("menu: {}'s body: {}", lead_name(lead), if settings::body_theirs(lead) { "the character's (experimental)" } else { "their own" }));
+        }
+        Item::Moves(lead) => {
+            settings::set_moves(lead, (i32::from(settings::moves(lead)) + step).rem_euclid(3) as u8);
+            crate::log(&format!("menu: {}'s moves: {}", lead_name(lead), ["their own", "the other lead's", "the character's"][settings::moves(lead) as usize]));
         }
         Item::Places => {
             settings::set_swap_places(!settings::swap_places());
@@ -786,6 +806,8 @@ pub fn run() {
     crate::log("menu ready: F5 (or RB + D-pad Right on an Xbox pad) opens it");
 
     let mut keys_before = [false; 6];
+    // Research (test 7): F6 starts a search of the game's memory (`wears::research_scan`).
+    let mut f6_before = false;
     // The picker's other keys: Escape, Backspace, Page Up, Page Down, Space, then A to Z and 0 to 9.
     let mut more: Vec<u16> = vec![VK_ESCAPE, VK_BACK, VK_PRIOR, VK_NEXT, VK_SPACE];
     more.extend(0x41u16..=0x5A);
@@ -845,6 +867,10 @@ pub fn run() {
             held[i] = if front && up_down[i] { held[i] + 1 } else { 0 };
             again[i] = held[i] > 20 && held[i] % 3 == 0;
         }
+        let f6 = unsafe { GetAsyncKeyState(0x75) } as u16 & 0x8000 != 0;
+        if front && f6 && !f6_before {
+        }
+        f6_before = f6;
         let toggle = pressed[0] || (front && pad & XINPUT_GAMEPAD_RIGHT_SHOULDER != 0 && pad_new & XINPUT_GAMEPAD_DPAD_RIGHT != 0);
         let mut dirty = false;
         // The hints name the keys of what was used last.

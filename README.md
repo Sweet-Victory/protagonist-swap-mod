@@ -1,6 +1,8 @@
-# Protagonist Swap Mod — Alpha 2.0
+# Protagonist Swap Mod — Alpha 2.1
 
 Play the game with **any story character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
+
+**New: their own body.** Set **Body** to the character's own in F5 and they play on their own skeleton, at their own height and build, while the game still treats them as Lucia or Jason: the voice, fighting, health, stamina and focus carry over.
 
 It is **one file you drop in**. It works with the **official Darner** and with **CNF** (larp), and has its own menu on **F5**.
 
@@ -45,7 +47,7 @@ All taken in the game with the mod, in its own story scenes and gameplay. They s
 
 ## Install
 
-Download `ProtagonistSwapMod-alpha2.0.zip` from the Releases page and **unzip the whole thing**.
+Download `ProtagonistSwapMod-alpha2.1.zip` from the Releases page and **unzip the whole thing**.
 
 **CNF (larp):** drag your CNF folder onto **`Install for CNF.cmd`**. (Or double-click it and paste the folder's path.)
 
@@ -84,6 +86,19 @@ Good to know:
 - **Fullscreen on CNF:** press **Alt + Enter** in the game window. The menu shows over it.
 - **Going back to Lucia or Jason:** set them to herself or himself in F5. They come back in their default look; clothes and haircuts picked as the other character do not carry over, so dress them at the in-game wardrobe.
 
+## Their own body
+
+By default the character goes on Lucia's or Jason's skeleton. Set **Body** to the character's own in F5, then **save and load**, and they play on their own skeleton instead: their own height and proportions (Vicki stands a little taller than Lucia), no stretched hands for men on Lucia.
+
+The game still treats them as Lucia or Jason: the protagonist's voice, fighting, phone, missions, and health, stamina and focus with their levels from the workout app.
+
+- **A change of body applies after a load.** Pick it in F5, save, load that save.
+- **Outfits come from the F5 menu.** With their own body, the character wears their own outfits (the **Outfit** row). The game's wardrobe and shops sell clothes made for Lucia's and Jason's bodies, which don't fit another skeleton, so they are not used; with Body set to Lucia's or Jason's, the wardrobe works as before.
+
+## Moves
+
+The **Moves** row picks how the protagonist fights: their own moves, the other protagonist's (Jason fighting like Lucia, Lucia like Jason), or, with their own body, the character's own as the game gives them. It works with any body, also for Lucia and Jason as themselves, and the wardrobe keeps working. It applies after a load.
+
 ## Swap places
 
 Without it, a scene with the character you play as shows them twice: you, and the game's own. Set **Swap places** to **On** in F5 and the game's own one is shown as Lucia (or Jason) instead. Play as Mandy, and Mandy's place in the story is taken by Lucia.
@@ -99,6 +114,8 @@ Lucia and Jason each have a card. Up/Down choose a row, Left/Right change it, F5
 - **Lucia plays as** / **Jason plays as**: the character, or Herself / Himself. Both start as themselves. Left/Right steps through the main cast; **Enter** (or A) opens the list of everyone.
 - **Outfit** (under a character): that character's own outfit, from 0. Picking one keeps it. Vicki has one more after her last, **Base skin**.
 - **Wardrobe** (under a character): **On**, clothes from the game's wardrobe and shops go on the character; **Off**, the character stays in the outfit above. On is the default.
+- **Body** (under a character): Lucia's or Jason's skeleton (the default), or the character's own. Applies after a load. Not shown when Lucia plays as Jason or Jason as Lucia.
+- **Moves**: their own, the other protagonist's, or (with the character's own body) the character's. Applies after a load.
 - **Swap places**: **On**, the character you play as is shown as Lucia or Jason wherever the game has them, so the two really trade places and nobody is doubled. Off is the default.
 - **Mod**: On, or Off (Lucia and Jason as the game has them).
 
@@ -124,7 +141,7 @@ A save made as another character keeps that character's clothes as the protagoni
 ## Known issues
 
 - **Most of the 312 characters have not been tried.** The main cast are the tested ones. Some of the others may look odd, and a character the game gives no outfits can't be worn.
-- **Experimental characters** (men on Lucia, women on Jason) can look wrong; men on Lucia have stretched hands. The groups are sorted by the characters' names, so a few may be in the wrong group or under "Others".
+- **Experimental characters** (men on Lucia, women on Jason) can look wrong on the protagonist's skeleton (men on Lucia have stretched hands); their own body avoids that. The groups are sorted by the characters' names, so a few may be in the wrong group or under "Others".
 - **After changing character, the wardrobe needs one save and load** before it applies outfits to the new character (step 3 above). Without it, the wardrobe shows the outfit but does not put it on, and body armour does not show on the character.
 - **Jason's side is newer and less tested than Lucia's.**
 - Not every outfit of every character has been checked; some may look odd.
@@ -132,6 +149,16 @@ A save made as another character keeps that character's clothes as the protagoni
 - On Darner in **exclusive fullscreen** the menu may not show; windowed or borderless is fine.
 - If you set Lucia or Jason back to themselves on an older version and they look wrong after updating: pick any character for them once in F5, then switch back.
 - **Swap places** is new: seen working with Vicki and Mandy in place of Lucia. Jason's side works the same way but has not been played yet.
+- **Their own body is new.** Played with Vicki and Mandy for Lucia and Cal, Mandy and Raul for Jason. Fights, phone calls and respawns have had less play than walking around; tell us what breaks.
+- **With their own body, the game's wardrobe is not used** (see "Their own body"). Dress the character from the Outfit row in F5.
+- **After switching between Lucia and Jason** with their own body on both, if a bar looks wrong, save and load once.
+- **A change of Body or Moves applies after a load**, not at once.
+
+## New in alpha 2.1
+
+- **Their own body:** the character plays on their own skeleton, at their own height, while the game treats them as Lucia or Jason — voice, fighting, health, stamina and focus included. Set **Body** in F5.
+- **Moves:** Jason can fight like Lucia and Lucia like Jason, with any body.
+- **Fixed:** with their own body, a character flickering between outfits, and Jason showing invisible in an outfit from Jason's wardrobe.
 
 ## New in alpha 2.0
 
@@ -165,9 +192,7 @@ A save made as another character keeps that character's clothes as the protagoni
 
 ## Planned for the next update
 
-**Skeleton swap.** Right now the character you pick goes on Lucia's or Jason's own skeleton, which is why men on Lucia have stretched hands. The next step is to give the character their own skeleton as well, so anyone fits either protagonist.
-
-It already runs in testing: a new game started with Lucia as Raul and Jason as Vicki, each in their own body. It is not in this release because the swapped character loses their voice, melee does not work, and the health bar shows wrong. Once those are fixed, it goes in.
+**The wardrobe with their own body:** each character's own outfits in the in-game wardrobe, and their hairstyles at the barber.
 
 ## Reporting a problem
 

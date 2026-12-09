@@ -114,7 +114,41 @@ static BODY: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(fals
 /// made while playing as them (the user, 2026-12-07). Left out of the release until what a
 /// playable lead's model carries can be given to the other model. The file's lines are still
 /// read and kept, so turning this on brings a setting back as it was.
-pub const BODY_SWITCH: bool = false;
+pub const BODY_SWITCH: bool = true;
+/// TEST 22: whose moves (the brawling style) a lead built from a character's model gets:
+/// 0 the lead's own, 1 the other lead's, 2 the character's own. See `wears::body_lend`.
+static MOVES: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
+
+pub fn moves(lead: usize) -> u8 {
+    MOVES[lead].load(Relaxed).min(2)
+}
+
+fn moves_text(lead: usize) -> &'static str {
+    ["own", "other", "theirs"][moves(lead) as usize]
+}
+
+/// TEST 25: further words of a lead's model record (offsets) lent with Body: Theirs, from the ini
+/// line `lend_extra` (hex offsets, comma separated): to find the one behind the health bar.
+static LEND_EXTRA: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Test 28: the full spoof found on 2026-12-09 (every word of the lead's record that loads safely
+/// on a character's body; 1c0 among them cures the red health bar). Used when the ini names none.
+const LEND_DEFAULT: [usize; 19] = [0x170, 0x17c, 0x1fc, 0x218, 0x228, 0x240, 0x244, 0x19c, 0x1c0, 0x1cc, 0x1d4, 0x1d8, 0x204, 0x208, 0x234, 0x268, 0x26c, 0x288, 0x294];
+
+pub fn lend_extra() -> Vec<usize> {
+    let v = LEND_EXTRA.lock().map(|v| v.clone()).unwrap_or_default();
+    if v.is_empty() { LEND_DEFAULT.to_vec() } else { v }
+}
+
+fn lend_extra_text() -> String {
+    lend_extra().iter().map(|o| format!("{o:x}")).collect::<Vec<_>>().join(", ")
+}
+
+pub fn set_moves(lead: usize, moves: u8) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    MOVES[lead].store(moves.min(2), Relaxed);
+    save();
+}
 
 /// The places in a lead's list of the characters last picked for them.
 pub fn recent(lead: usize) -> Vec<usize> {
@@ -204,6 +238,7 @@ const HEAD: &str = "\
 ; jason: jason (himself), or a character's id (cal, boobie, drequan, raul, brian, vicki, mattia, ...).   jason_look: that character's outfit, from 0.
 ; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
 ; lucia_body, jason_body: own (the lead keeps their own skeleton and wears the character's look) or theirs (EXPERIMENTAL: the lead is built from the character's own model; shows after a load).
+; lucia_moves, jason_moves: with body theirs, whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
 ; lucia_recent, jason_recent: the characters last picked, kept by the mod for the picker.
 ; lucia_was_swapped, jason_was_swapped: kept by the mod (yes once that lead has played as someone else: only then is their own look given back).
 ";
@@ -215,7 +250,7 @@ pub fn file() -> Option<PathBuf> {
 fn text_now() -> String {
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
+        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
         if restore() { "off" } else { "on" },
         character(0).id,
         look(0),
@@ -228,6 +263,9 @@ fn text_now() -> String {
         if swapped(1) { "yes" } else { "no" },
         body_text(0),
         body_text(1),
+        moves_text(0),
+        moves_text(1),
+        lend_extra_text(),
         recent_text(0),
         recent_text(1),
     )
@@ -278,6 +316,20 @@ pub fn reload() -> Option<String> {
             "swap_places" => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
             "lucia_body" => BODY[0].store(v == "theirs", Relaxed),
             "jason_body" => BODY[1].store(v == "theirs", Relaxed),
+            "lend_extra" => {
+                let list: Vec<usize> = v.split(',').filter_map(|x| usize::from_str_radix(x.trim().trim_start_matches("0x").trim_start_matches('+'), 16).ok()).collect();
+                if let Ok(mut e) = LEND_EXTRA.lock() {
+                    *e = list;
+                }
+            }
+            "lucia_moves" | "jason_moves" => MOVES[usize::from(k == "jason_moves")].store(
+                match v.as_str() {
+                    "other" => 1,
+                    "theirs" => 2,
+                    _ => 0,
+                },
+                Relaxed,
+            ),
             "lucia_recent" | "jason_recent" => {
                 let lead = usize::from(k == "jason_recent");
                 let ids: Vec<&'static str> = v.split(',').filter_map(|id| roster(lead).iter().find(|c| c.key != 0 && c.id == id.trim()).map(|c| c.id)).take(5).collect();

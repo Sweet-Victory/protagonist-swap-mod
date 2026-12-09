@@ -22,6 +22,7 @@ mod mem;
 mod roster;
 mod settings;
 mod ui;
+mod watch;
 mod wears;
 
 use std::ffi::c_void;
@@ -44,7 +45,7 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcess, GetCurrentProcessId};
 
 
-const VERSION: &str = "alpha 2.0";
+const VERSION: &str = "alpha 2.1";
 
 /// The game this is for: game_scarlett_master.exe of the Xbox version 1.0.2.1, by its PE header.
 const GAME_MACHINE: u16 = 0x8664;
@@ -200,6 +201,8 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         if let Some(line) = settings::reload() {
             log(&line);
         }
+        // Test 22: what "body: theirs" lent to a character's record goes back after a few seconds.
+        wears::body_give_back(None, true);
         std::thread::sleep(Duration::from_secs(1));
     }
 }
