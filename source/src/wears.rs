@@ -961,6 +961,30 @@ fn lead_of_record(record: u64) -> Option<&'static Lead> {
     LEADS.iter().find(|l| l.known() && l.record.load(Relaxed) as u64 == record)
 }
 
+/// The game image's base, for the morph layer.
+pub(crate) fn base() -> usize {
+    BASE.load(Relaxed)
+}
+
+/// Whether `ped` is a ped of this lead's model: the lead's own, or (with Body: theirs) the
+/// character's own model the lead is built from.
+pub(crate) fn is_ped_of(lead: usize, ped: u64) -> bool {
+    if ped <= 0x1_0000 || lead >= LEADS.len() {
+        return false;
+    }
+    let Some(record) = mem::u64(ped as usize + 0x20).filter(|&r| r != 0) else {
+        return false;
+    };
+    record == LEADS[lead].record.load(Relaxed) as u64
+        || (LEADS[lead].body_theirs() && record == LEADS[lead].other_record.load(Relaxed) as u64)
+}
+
+/// The local player as this lead's ped, if the game is controlling that lead now.
+pub(crate) fn ped_of_lead(lead: usize) -> Option<u64> {
+    let player = local_player();
+    (player != 0 && is_ped_of(lead, player)).then_some(player)
+}
+
 static PLACES_SAID: AtomicU64 = AtomicU64::new(0);
 
 /// "Swap places": a ped of the character a lead plays as is dressed (`ped` its address) or built
@@ -1169,6 +1193,8 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
     let Some(lead) = record.and_then(lead_of_record) else {
         // "Body: theirs": a ped of the character's own model, which the lead is built from.
         if let Some(lead) = record.and_then(|r| LEADS.iter().find(|l| l.body_theirs() && r != 0 && l.other_record.load(Relaxed) as u64 == r)) {
+            // A look or outfit change asks for the character's morphs again.
+            crate::morphs::note_ped(lead.index, regs.rcx);
             if let Some(look) = lead.body_worn(regs.rdx) {
                 lead.body_files();
                 wears_said(lead, "body: theirs: dressed in the look picked", regs.rdx, regs.rcx, regs.ret);
@@ -1183,6 +1209,8 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
         }
         return;
     };
+    // A look or outfit change asks for the character's morphs again.
+    crate::morphs::note_ped(lead.index, regs.rcx);
     let wearing = lead.wearing();
     game_view_at_dress(lead, regs.rdx);
     match lead.worn(regs.rdx) {
@@ -2111,6 +2139,7 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
     if let Ok(mut said) = GUARDED.lock() {
         said.clear();
     }
+    crate::morphs::session_reset();
 }
 
 /// Before the game's every-frame removal of peds, on its own thread: acts on a change of a
@@ -2122,6 +2151,7 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
     if IN_TICK.swap(true, Relaxed) {
         return;
     }
+    crate::morphs::tick();
     for lead in &LEADS {
         // The base skin, made a moment ago and not taken in that frame: asked again, every
         // tenth frame, until it is taken or the count runs out.
@@ -2580,6 +2610,8 @@ pub fn install(base: usize) -> Result<(), String> {
     }
     hook::write_live(&patches)?;
     say(format_args!("{} hooks placed (dress, build, repeat filter, session, every frame; research: add-a-piece, the watch)", patches.len()));
+    // Best effort: without the skin hooks only the visible body sculpt is missing.
+    say(format_args!("{}", crate::sculpt::install(base)));
     Ok(())
 }
 

@@ -1,8 +1,9 @@
 //! The Protagonist Swap mod, a standalone DLL (grown out of the Vicky mod): it loads into the
 //! runtime (Darner or larp/CNF), finds the game's image in memory, places its hooks ("a lead
 //! wears", `wears`), reads its settings from `protagonist-swap.ini` (`settings`), and has a
-//! menu on F5 (`ui`, with `iat` hiding its keys from the game while it is open). `datapatch`
-//! (the Vicky mod's two outfit-data changes in memory) is kept but not used.
+//! menu on F5 (`ui`, with `iat` hiding its keys from the game while it is open), including each
+//! character's own body morphs (`morphs`) and their render-time bone sculpt (`sculpt`).
+//! `datapatch` (the Vicky mod's two outfit-data changes in memory) is kept but not used.
 //!
 //! Two ways in:
 //! - as `winmm.dll` beside the runtime's exe (both darner.exe and larp.exe import winmm.dll):
@@ -19,7 +20,9 @@ mod exports;
 mod hook;
 mod iat;
 mod mem;
+mod morphs;
 mod roster;
+mod sculpt;
 mod settings;
 mod ui;
 mod watch;

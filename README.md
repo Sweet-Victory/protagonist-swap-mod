@@ -67,7 +67,7 @@ Windows may ask whether to run a file that came from the internet: choose Run. E
 Both files are the same mod; for CNF it has to be named `winmm.dll`.
 </details>
 
-Do **not** use it together with The Vicky Mod (`vicky-swap.dll`, its `winmm.dll`, or the old `darner-vicky.exe` build), or together with Menyoo's "Wear Appearance Mode": they all change the protagonists' look in the same places.
+Do **not** use it together with The Vicky Mod (`vicky-swap.dll`, its `winmm.dll`, or the old `darner-vicky.exe` build), or together with Menyoo's "Wear Appearance Mode": they all change the protagonists' look in the same places. Do not use another mod's body-morph sliders either; both write the same native expressions.
 
 ## How to use it
 
@@ -95,6 +95,14 @@ The game still treats them as Lucia or Jason: the protagonist's voice, fighting,
 - **A change of body applies after a load.** Pick it in F5, save, load that save.
 - **Outfits come from the F5 menu.** With their own body, the character wears their own outfits (the **Outfit** row). The game's wardrobe and shops sell clothes made for Lucia's and Jason's bodies, which don't fit another skeleton, so they are not used; with Body set to Lucia's or Jason's, the wardrobe works as before.
 
+## Body morphs
+
+**Morphs** under a character opens a screen of that character's body shape: 27 values in eight regions (bust, glutes, hips, waist, belly, back, shoulders, neck, arms and legs), with a weight and a muscle value where the game has one. The values are kept per character and per lead in `protagonist-swap.ini` as `lucia_morphs_<character>` and `jason_morphs_<character>` lines.
+
+The shape follows the character through outfit changes and loads, works with either body (Lucia's or Jason's skeleton, or the character's own), and both leads keep it in shared scenes and first-person mirrors. Setting a value back to 0.00 returns that part to the character's default; **Reset all morphs** clears the character. The overall Fat/Muscle sliders, height scaling and body presets are not included.
+
+`sculpt = off` in `protagonist-swap.ini` turns only the render-time sculpt off and leaves the game's native expressions.
+
 ## Moves
 
 The **Moves** row picks how the protagonist fights: their own moves, the other protagonist's (Jason fighting like Lucia, Lucia like Jason), or, with their own body, the character's own as the game gives them. It works with any body, also for Lucia and Jason as themselves, and the wardrobe keeps working. It applies after a load.
@@ -114,6 +122,7 @@ Lucia and Jason each have a card. Up/Down choose a row, Left/Right change it, F5
 - **Lucia plays as** / **Jason plays as**: the character, or Herself / Himself. Both start as themselves. Left/Right steps through the main cast; **Enter** (or A) opens the list of everyone.
 - **Outfit** (under a character): that character's own outfit, from 0. Picking one keeps it. Vicki has one more after her last, **Base skin**.
 - **Wardrobe** (under a character): **On**, clothes from the game's wardrobe and shops go on the character; **Off**, the character stays in the outfit above. On is the default.
+- **Morphs** (under a character): opens that character's body-shape screen, in eight regions. Left/Right changes the value by 0.05; Enter resets one value, or all of them on the last row; Backspace (B on pad) goes back. The values belong to the character and the lead, so Lucia as Mandy and Jason as Mandy can differ.
 - **Body** (under a character): Lucia's or Jason's skeleton (the default), or the character's own. Applies after a load. Not shown when Lucia plays as Jason or Jason as Lucia.
 - **Moves**: their own, the other protagonist's, or (with the character's own body) the character's. Applies after a load.
 - **Swap places**: **On**, the character you play as is shown as Lucia or Jason wherever the game has them, so the two really trade places and nobody is doubled. Off is the default.

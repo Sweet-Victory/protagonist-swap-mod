@@ -183,6 +183,32 @@ pub fn redirect_call(site: usize, target: usize, before: Before, skippable: bool
     Ok(Patch { at: site, expected: found.to_vec(), new: call, what })
 }
 
+/// Sends the call at `site` through a stub to `wrapper`, which can call what was there before and
+/// work on its result. If another mod already redirected the call, ours goes in front of its
+/// wrapper. Returns the patch and the address ours is to call.
+pub fn tail_call_chain(site: usize, wrapper: usize, what: &'static str) -> Result<(Patch, usize), String> {
+    let mut found = [0u8; 5];
+    if !crate::mem::bytes(site, &mut found) || found[0] != 0xE8 {
+        return Err(format!("{what}: bytes at {site:#x} are {found:02x?}, not a call"));
+    }
+    let rel = i32::from_le_bytes([found[1], found[2], found[3], found[4]]);
+    let actual = (site as i64 + 5 + i64::from(rel)) as usize;
+    if actual < 0x1_0000 {
+        return Err(format!("{what}: the call at {site:#x} goes to a bad address {actual:#x}"));
+    }
+    // mov rax, wrapper; jmp rax: position-independent, and only reached once the call is patched.
+    let mut code = [0x90u8; 16];
+    code[0] = 0x48;
+    code[1] = 0xB8;
+    code[2..10].copy_from_slice(&(wrapper as u64).to_le_bytes());
+    code[10] = 0xFF;
+    code[11] = 0xE0;
+    let stub = place(site, &code)?;
+    let mut call = vec![0xE8];
+    call.extend(rel32(site + 5, stub)?);
+    Ok((Patch { at: site, expected: found.to_vec(), new: call, what }, actual))
+}
+
 /// The patch that turns the entry `entry`, whose first bytes must be `prologue` (whole,
 /// position-independent instructions, at least 5 bytes), into a jump to a thunk running `before`.
 pub fn hook_entry(entry: usize, prologue: &[u8], before: Before, what: &'static str) -> Result<Patch, String> {
