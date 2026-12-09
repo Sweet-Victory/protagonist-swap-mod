@@ -17,7 +17,8 @@ static REAL_RAW: AtomicUsize = AtomicUsize::new(0);
 /// The keys the menu uses; hidden from the game while it is open. While its picker is open a
 /// name is typed into its search, so every key is the menu's then (or typing "w" would walk).
 fn menu_key(vk: i32) -> bool {
-    crate::ui::picking() || matches!(vk, 0x25..=0x28 | 0x0D | 0x74) // arrows, Enter, F5
+    // The picker types a name; the morph screen also owns Page Up/Down.
+    crate::ui::picking() || crate::ui::morphing() || matches!(vk, 0x25..=0x28 | 0x0D | 0x74) // arrows, Enter, F5
 }
 
 unsafe extern "system" fn async_key_state(vk: i32) -> i16 {

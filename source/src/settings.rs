@@ -28,6 +28,14 @@ pub struct Character {
 /// The leads: 0 Lucia, 1 Jason.
 pub const LEADS: usize = 2;
 
+/// One character's 27 morph values for one lead. Only characters with a non-zero value are kept.
+struct MorphEntry {
+    lead: u8,
+    id: &'static str,
+    values: [f32; crate::morphs::COUNT],
+}
+static MORPHS: Mutex<Vec<MorphEntry>> = Mutex::new(Vec::new());
+
 /// The characters seen working for each lead (by id), in the order the menu has had them: the
 /// "main cast", first in the lead's list. Everyone else of `roster::ALL` follows, for both leads
 /// alike (asked for on Discord, 2026-12-06 and 07: Mia, Kat, "Mathias" = cs_mattia, and a man for
@@ -176,6 +184,8 @@ static LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// Lucia herself does not), Jason's 1.
 static WARDROBE: [AtomicU8; LEADS] = [AtomicU8::new(2), AtomicU8::new(1)];
 static RESTORE: AtomicBool = AtomicBool::new(false);
+/// Whether the morphs also scale the rendered bones.
+static SCULPT: AtomicBool = AtomicBool::new(true);
 /// "Swap places" (alpha 1.3): the character a lead plays as is shown as that lead wherever the
 /// game has them, so that no scene shows the same character twice (off unless the file or the
 /// menu says on).
@@ -203,6 +213,107 @@ pub fn look(lead: usize) -> usize {
     LOOK[lead].load(Relaxed)
 }
 
+/// The body morphs of the character this lead plays as (all 0.00 when none were set).
+pub fn morphs(lead: usize) -> [f32; crate::morphs::COUNT] {
+    let id = character(lead).id;
+    let Ok(list) = MORPHS.lock() else {
+        return [0.0; crate::morphs::COUNT];
+    };
+    list.iter()
+        .find(|e| e.lead as usize == lead && e.id == id)
+        .map_or([0.0; crate::morphs::COUNT], |e| e.values)
+}
+
+/// How many of the character's morphs are not 0.00, for the menu.
+pub fn morph_count(lead: usize) -> usize {
+    morphs(lead).iter().filter(|v| v.abs() >= 0.005).count()
+}
+
+/// One morph of the character this lead plays as, changed by `value` (clamped to its range and
+/// written to the file). A value of 0.00 removes it again.
+pub fn set_morph(lead: usize, index: usize, value: f32) {
+    if lead >= LEADS || index >= crate::morphs::COUNT {
+        return;
+    }
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let id = character(lead).id;
+    let value = crate::morphs::clamp(index, value);
+    {
+        let Ok(mut list) = MORPHS.lock() else { return };
+        if let Some(entry) = list.iter_mut().find(|e| e.lead as usize == lead && e.id == id) {
+            entry.values[index] = value;
+        } else if value.abs() >= 0.005 {
+            let mut values = [0.0; crate::morphs::COUNT];
+            values[index] = value;
+            list.push(MorphEntry { lead: lead as u8, id, values });
+        }
+        list.retain(|e| {
+            !(e.lead as usize == lead && e.id == id && e.values.iter().all(|v| v.abs() < 0.005))
+        });
+    }
+    save();
+}
+
+/// One step (or reset) of one morph.
+pub fn add_morph(lead: usize, index: usize, step: f32) {
+    let current = morphs(lead).get(index).copied().unwrap_or(0.0);
+    set_morph(lead, index, current + step);
+}
+
+/// Back to 0.00 for one morph.
+pub fn reset_morph(lead: usize, index: usize) {
+    set_morph(lead, index, 0.0);
+}
+
+/// All of the character's morphs back to 0.00.
+pub fn reset_morphs(lead: usize) {
+    if lead >= LEADS {
+        return;
+    }
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let id = character(lead).id;
+    if let Ok(mut list) = MORPHS.lock() {
+        list.retain(|e| !(e.lead as usize == lead && e.id == id));
+    }
+    save();
+}
+
+/// The values of a morph line: 27 comma-separated numbers, missing ones 0.00.
+fn morph_values(text: &str) -> [f32; crate::morphs::COUNT] {
+    let mut values = [0.0; crate::morphs::COUNT];
+    for (i, part) in text.split(',').take(crate::morphs::COUNT).enumerate() {
+        if let Ok(value) = part.trim().parse::<f32>() {
+            values[i] = crate::morphs::clamp(i, value);
+        }
+    }
+    values
+}
+
+/// The file's morph lines, sorted by lead and character, for `text_now`.
+fn morphs_text() -> String {
+    let Ok(list) = MORPHS.lock() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for lead in 0..LEADS {
+        let mut entries: Vec<&MorphEntry> = list.iter().filter(|e| e.lead as usize == lead).collect();
+        entries.sort_by_key(|e| e.id);
+        for entry in entries {
+            if entry.values.iter().all(|v| v.abs() < 0.005) {
+                continue;
+            }
+            let values: Vec<String> = entry.values.iter().map(|v| format!("{v:.2}")).collect();
+            out.push_str(&format!(
+                "{}_morphs_{} = {}\r\n",
+                ["lucia", "jason"][lead],
+                entry.id,
+                values.join(",")
+            ));
+        }
+    }
+    out
+}
+
 /// Whether the game's own composed outfits (its wardrobe, barber, shops, a save's) go on a
 /// lead who wears a character. AUTO is Lucia's only; for Jason it counts as ON.
 pub fn wardrobe(lead: usize) -> Wardrobe {
@@ -216,6 +327,11 @@ pub fn wardrobe(lead: usize) -> Wardrobe {
 /// The mod off: nobody is dressed in another look, and Lucia gets her own look back.
 pub fn restore() -> bool {
     RESTORE.load(Relaxed)
+}
+
+/// Whether the body morphs also scale the rendered bones.
+pub fn sculpt() -> bool {
+    SCULPT.load(Relaxed)
 }
 
 /// Whether a lead has ever played as another character (see [`SWAPPED`]).
@@ -232,10 +348,12 @@ const HEAD: &str = "\
 ; The Protagonist Swap mod (standalone DLL). Read again while the game runs.
 ; F5 in the game opens the menu, where all of these are set; its changes are written here.
 ; mod: on, or off (both leads as the game has them).
+; sculpt: on, the body morphs also scale the rendered bones (the visible part); off, only the game's native expressions are written.
 ; lucia: lucia (herself), or a character's id as the F5 picker lists them (vicki, mandy, baelux, roxy, raul, mia, kat, ...).   lucia_look: that character's outfit, from 0.
 ; wardrobe: off (always the look above) or on (the game's wardrobe, barber and shops on Lucia).
 ; jason_wardrobe: off or on, the same for Jason.
 ; jason: jason (himself), or a character's id (cal, boobie, drequan, raul, brian, vicki, mattia, ...).   jason_look: that character's outfit, from 0.
+; lucia_morphs_<id>, jason_morphs_<id>: that character's 27 body morphs in the mod's fixed order, each from -1.00 to 1.50 (0.00 normal), as the F5 Morphs screen sets them. Kept per lead and character.
 ; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
 ; lucia_body, jason_body: own (the lead keeps their own skeleton and wears the character's look) or theirs (EXPERIMENTAL: the lead is built from the character's own model; shows after a load).
 ; lucia_moves, jason_moves: with body theirs, whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
@@ -250,8 +368,9 @@ pub fn file() -> Option<PathBuf> {
 fn text_now() -> String {
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
+        "{head}mod = {}\r\nsculpt = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n{}",
         if restore() { "off" } else { "on" },
+        if sculpt() { "on" } else { "off" },
         character(0).id,
         look(0),
         if wardrobe(0) == Wardrobe::Off { "off" } else { "on" },
@@ -268,20 +387,24 @@ fn text_now() -> String {
         lend_extra_text(),
         recent_text(0),
         recent_text(1),
+        morphs_text(),
     )
 }
 
 fn summary() -> String {
     format!(
-        "settings: mod {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}",
+        "settings: mod {}, sculpt {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}, morphs {}/{}",
         if restore() { "OFF" } else { "ON" },
+        if sculpt() { "ON" } else { "OFF" },
         character(0).name,
         look(0),
         wardrobe(0),
         character(1).name,
         look(1),
         wardrobe(1),
-        if swap_places() { "ON" } else { "OFF" }
+        if swap_places() { "ON" } else { "OFF" },
+        morph_count(0),
+        morph_count(1)
     )
 }
 
@@ -295,14 +418,32 @@ pub fn reload() -> Option<String> {
     }
     let text = std::fs::read_to_string(&path).ok()?;
     let before = summary();
+    let mut parsed_morphs: Vec<MorphEntry> = Vec::new();
     for line in text.lines() {
         let line = line.split(';').next().unwrap_or("").trim();
         let Some((k, v)) = line.split_once('=') else { continue };
         let (k, v) = (k.trim().to_ascii_lowercase(), v.trim().to_ascii_lowercase());
+        // The morph lines, one character each: `lucia_morphs_vicki = v0,v1,...`.
+        let morph_line = k
+            .strip_prefix("lucia_morphs_")
+            .map(|id| (0usize, id))
+            .or_else(|| k.strip_prefix("jason_morphs_").map(|id| (1usize, id)));
+        if let Some((lead, id)) = morph_line {
+            if let Some(character) = roster(lead).iter().find(|c| c.id == id) {
+                let values = morph_values(&v);
+                if let Some(entry) = parsed_morphs.iter_mut().find(|e| e.lead as usize == lead && e.id == character.id) {
+                    entry.values = values;
+                } else if values.iter().any(|v| v.abs() >= 0.005) {
+                    parsed_morphs.push(MorphEntry { lead: lead as u8, id: character.id, values });
+                }
+            }
+            continue;
+        }
         let number = v.parse::<usize>().ok().filter(|n| *n < 64);
         let named = |lead: usize| roster(lead).iter().position(|c| c.id == v);
         match k.as_str() {
             "mod" => RESTORE.store(matches!(v.as_str(), "off" | "0"), Relaxed),
+            "sculpt" => SCULPT.store(matches!(v.as_str(), "on" | "1"), Relaxed),
             "wardrobe" | "lucia_wardrobe" => WARDROBE[0].store(
                 match v.as_str() {
                     // "on" is what "auto" was (and "auto" is still read): the menu has
@@ -371,6 +512,9 @@ pub fn reload() -> Option<String> {
             }
             _ => {}
         }
+    }
+    if let Ok(mut list) = MORPHS.lock() {
+        *list = parsed_morphs;
     }
     // A file of an earlier version, or one written by hand, with a character for Lucia: she has
     // played as someone else. Kept in the file from here on.
