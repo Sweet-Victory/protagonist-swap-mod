@@ -17,7 +17,8 @@ static REAL_RAW: AtomicUsize = AtomicUsize::new(0);
 /// The keys the menu uses; hidden from the game while it is open. While its picker is open a
 /// name is typed into its search, so every key is the menu's then (or typing "w" would walk).
 fn menu_key(vk: i32) -> bool {
-    crate::ui::picking() || matches!(vk, 0x25..=0x28 | 0x0D | 0x74) // arrows, Enter, F5
+    // Arrows, Enter, and the menu key (F5 unless the settings say otherwise).
+    crate::ui::picking() || crate::ui::capturing() || matches!(vk, 0x25..=0x28 | 0x0D) || vk == i32::from(crate::settings::menu_key())
 }
 
 unsafe extern "system" fn async_key_state(vk: i32) -> i16 {
@@ -195,7 +196,10 @@ unsafe extern "system" fn raw_input_data(input: *mut c_void, command: u32, data:
         // RAWINPUTHEADER (24 bytes on x64): dwType first; 1 is a keyboard. RAWKEYBOARD: MakeCode,
         // Flags, Reserved, VKey (u16 each), ...
         let kind = unsafe { std::ptr::read_unaligned(data as *const u32) };
-        if kind == 1 {
+        // A release (RI_KEY_BREAK, bit 0 of Flags) always reaches the game: a key it saw go down
+        // before the menu opened (the menu key itself, if the game uses it too) must not stay held.
+        let release = unsafe { std::ptr::read_unaligned(data.add(24 + 2) as *const u16) } & 1 != 0;
+        if kind == 1 && !release {
             let vkey = unsafe { data.add(24 + 6) } as *mut u16;
             if menu_key(i32::from(unsafe { std::ptr::read_unaligned(vkey) })) {
                 unsafe { std::ptr::write_unaligned(vkey, 0xFF) };

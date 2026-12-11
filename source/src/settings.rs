@@ -119,6 +119,60 @@ pub const BODY_SWITCH: bool = true;
 /// 0 the lead's own, 1 the other lead's, 2 the character's own. See `wears::body_lend`.
 static MOVES: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
 
+/// Alpha 2.2: the key that opens and closes the menu (`menu_key` in the file: F1 to F12, or a
+/// Windows virtual-key code like 0x77). F5 unless the file says otherwise.
+static MENU_KEY: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0x74);
+
+pub fn menu_key() -> u16 {
+    MENU_KEY.load(Relaxed)
+}
+
+/// Named keys besides F1-F12, A-Z, 0-9 and Numpad0-9.
+const KEY_NAMES: [(u16, &str); 13] = [
+    (0x2D, "Insert"), (0x2E, "Delete"), (0x24, "Home"), (0x23, "End"), (0x21, "PageUp"), (0x22, "PageDown"),
+    (0x13, "Pause"), (0x91, "ScrollLock"), (0x09, "Tab"), (0x08, "Backspace"), (0xC0, "Tilde"), (0x6A, "NumpadMultiply"), (0x6D, "NumpadMinus"),
+];
+
+/// A key's name for the menu and the file: "F8", "Insert", "M", "Numpad5", or the code as "0x77".
+pub fn key_name(k: u16) -> String {
+    match k {
+        0x70..=0x7B => format!("F{}", k - 0x6F),
+        0x41..=0x5A | 0x30..=0x39 => (k as u8 as char).to_string(),
+        0x60..=0x69 => format!("Numpad{}", k - 0x60),
+        _ => KEY_NAMES.iter().find(|n| n.0 == k).map_or_else(|| format!("{k:#04x}"), |n| n.1.to_string()),
+    }
+}
+
+pub fn menu_key_name() -> String {
+    key_name(menu_key())
+}
+
+/// Whether a key may open the menu: not the keys the menu itself uses (arrows, Enter, Escape),
+/// not mouse buttons, Shift, Ctrl, Alt or the Windows keys.
+pub fn key_allowed(k: u16) -> bool {
+    (0x08..=0xFE).contains(&k) && !matches!(k, 0x0D | 0x1B | 0x25..=0x28 | 0x10..=0x12 | 0xA0..=0xA5 | 0x5B | 0x5C)
+}
+
+fn parse_menu_key(v: &str) -> Option<u16> {
+    let v = v.trim();
+    let k = if let Some(hex) = v.strip_prefix("0x").or_else(|| v.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16).ok()?
+    } else {
+        (0x08..=0xFEu16).find(|k| key_name(*k).eq_ignore_ascii_case(v))?
+    };
+    key_allowed(k).then_some(k)
+}
+
+/// Sets the menu key (from the menu's "Menu key" row) and writes the file.
+pub fn set_menu_key(k: u16) {
+    if !key_allowed(k) {
+        return;
+    }
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    MENU_KEY.store(k, Relaxed);
+    save();
+}
+
 pub fn moves(lead: usize) -> u8 {
     MOVES[lead].load(Relaxed).min(2)
 }
@@ -239,6 +293,7 @@ const HEAD: &str = "\
 ; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
 ; lucia_body, jason_body: own (the lead keeps their own skeleton and wears the character's look) or theirs (EXPERIMENTAL: the lead is built from the character's own model; shows after a load).
 ; lucia_moves, jason_moves: with body theirs, whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
+; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. F5 by default.
 ; lucia_recent, jason_recent: the characters last picked, kept by the mod for the picker.
 ; lucia_was_swapped, jason_was_swapped: kept by the mod (yes once that lead has played as someone else: only then is their own look given back).
 ";
@@ -250,7 +305,7 @@ pub fn file() -> Option<PathBuf> {
 fn text_now() -> String {
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
+        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
         if restore() { "off" } else { "on" },
         character(0).id,
         look(0),
@@ -265,6 +320,7 @@ fn text_now() -> String {
         body_text(1),
         moves_text(0),
         moves_text(1),
+        menu_key_name(),
         lend_extra_text(),
         recent_text(0),
         recent_text(1),
@@ -322,6 +378,7 @@ pub fn reload() -> Option<String> {
                     *e = list;
                 }
             }
+            "menu_key" => MENU_KEY.store(parse_menu_key(&v).unwrap_or(0x74), Relaxed),
             "lucia_moves" | "jason_moves" => MOVES[usize::from(k == "jason_moves")].store(
                 match v.as_str() {
                     "other" => 1,

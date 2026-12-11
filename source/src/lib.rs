@@ -1,5 +1,5 @@
 //! The Protagonist Swap mod, a standalone DLL (grown out of the Vicky mod): it loads into the
-//! runtime (Darner or larp/CNF), finds the game's image in memory, places its hooks ("a lead
+//! runtime (Darner, larp/CNF or VODKA), finds the game's image in memory, places its hooks ("a lead
 //! wears", `wears`), reads its settings from `protagonist-swap.ini` (`settings`), and has a
 //! menu on F5 (`ui`, with `iat` hiding its keys from the game while it is open). `datapatch`
 //! (the Vicky mod's two outfit-data changes in memory) is kept but not used.
@@ -7,7 +7,7 @@
 //! Two ways in:
 //! - as `winmm.dll` beside the runtime's exe (both darner.exe and larp.exe import winmm.dll):
 //!   every winmm export is passed on to Windows' own winmm.dll (`exports`);
-//! - from Darner's `mods` folder (any name): the exports are then unused.
+//! - from Darner's or VODKA's `mods` folder (any name): the exports are then unused.
 //!
 //! The log is `protagonist-swap.log` beside this DLL.
 
@@ -45,7 +45,7 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcess, GetCurrentProcessId};
 
 
-const VERSION: &str = "alpha 2.1";
+const VERSION: &str = "alpha 2.2";
 
 /// The game this is for: game_scarlett_master.exe of the Xbox version 1.0.2.1, by its PE header.
 const GAME_MACHINE: u16 = 0x8664;

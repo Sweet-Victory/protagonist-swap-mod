@@ -1,16 +1,18 @@
-# Protagonist Swap Mod — Alpha 2.1
+# Protagonist Swap Mod — Alpha 2.2
 
 Play the game with **any story character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
 
 **New: their own body.** Set **Body** to the character's own in F5 and they play on their own skeleton, at their own height and build, while the game still treats them as Lucia or Jason: the voice, fighting, health, stamina and focus carry over.
 
-It is **one file you drop in**. It works with the **official Darner** and with **CNF** (larp), and has its own menu on **F5**.
+It is **one file you drop in**. It works with the **official Darner**, with **CNF** (larp) and with **VODKA**, and has its own menu on **F5** (or a key of your choice).
 
 ![Vicki and Raul in a story scene, with the mod's F5 menu open](images/vicki-and-raul-story-scene.jpg)
 
 **Works with:** the Xbox version of the game, **1.0.2.1** only. No game files are included; you need your own copy.
 
-**CNF** is a separate project; get it and its source code at https://github.com/gamingwithhomie/larp
+**CNF** is a separate project; get it and its source code at https://github.com/larpcity/larp
+
+**VODKA** is a separate project too; get it at https://github.com/skuza-oss/vodka
 
 ## Who you can play as
 
@@ -47,9 +49,11 @@ All taken in the game with the mod, in its own story scenes and gameplay. They s
 
 ## Install
 
-Download `ProtagonistSwapMod-alpha2.1.zip` from the Releases page and **unzip the whole thing**.
+Download `ProtagonistSwapMod-alpha2.2.zip` from the Releases page and **unzip the whole thing**.
 
 **CNF (larp):** drag your CNF folder onto **`Install for CNF.cmd`**. (Or double-click it and paste the folder's path.)
+
+**VODKA:** drag your VODKA folder (the one with `vodka.exe`) onto **`Install for VODKA.cmd`**. (Or double-click it and paste the folder's path.)
 
 **Darner (official `darner.exe`):** double-click **`Install for Darner.cmd`**.
 
@@ -64,10 +68,12 @@ Windows may ask whether to run a file that came from the internet: choose Run. E
 
 **Darner:** open `%LOCALAPPDATA%\darner` (paste that into the Explorer address bar), make a folder named `mods` in it if there is none, and copy `for-Darner\protagonist-swap.dll` into `mods`. If you start Darner with your own `DARNER_HOME`, the `mods` folder goes in that folder instead.
 
-Both files are the same mod; for CNF it has to be named `winmm.dll`.
+**VODKA:** make a folder named `mods` next to `vodka.exe` if there is none, and copy `for-VODKA\protagonist-swap.dll` into it.
+
+All the files are the same mod; for CNF it has to be named `winmm.dll`.
 </details>
 
-Do **not** use it together with The Vicky Mod (`vicky-swap.dll`, its `winmm.dll`, or the old `darner-vicky.exe` build), or together with Menyoo's "Wear Appearance Mode": they all change the protagonists' look in the same places.
+Do **not** use it together with The Vicki Mod (`vicki-mod.dll`, `vicky-swap.dll`, its `winmm.dll`, or the old `darner-vicky.exe` build), or together with Menyoo's "Wear Appearance Mode": they all change the protagonists' look in the same places.
 
 ## How to use it
 
@@ -109,7 +115,7 @@ Without it, a scene with the character you play as shows them twice: you, and th
 
 ## The F5 menu
 
-Lucia and Jason each have a card. Up/Down choose a row, Left/Right change it, F5 closes it. The line at the bottom says what the row you are on does, and the key hints follow what you used last, keyboard or controller. While the menu is open the game does not see those keys.
+Lucia and Jason each have a card. Up/Down choose a row, Left/Right change it, F5 (or your menu key) closes it. The line at the bottom says what the row you are on does, and the key hints follow what you used last, keyboard or controller. While the menu is open the game does not see those keys.
 
 - **Lucia plays as** / **Jason plays as**: the character, or Herself / Himself. Both start as themselves. Left/Right steps through the main cast; **Enter** (or A) opens the list of everyone.
 - **Outfit** (under a character): that character's own outfit, from 0. Picking one keeps it. Vicki has one more after her last, **Base skin**.
@@ -118,6 +124,7 @@ Lucia and Jason each have a card. Up/Down choose a row, Left/Right change it, F5
 - **Moves**: their own, the other protagonist's, or (with the character's own body) the character's. Applies after a load.
 - **Swap places**: **On**, the character you play as is shown as Lucia or Jason wherever the game has them, so the two really trade places and nobody is doubled. Off is the default.
 - **Mod**: On, or Off (Lucia and Jason as the game has them).
+- **Menu key**: the key that opens and closes this menu, F5 by default. Press Enter on the row, then the new key (Escape keeps the old one). Any key works except the arrows, Enter, Escape, Shift, Ctrl, Alt and the Windows keys; the key you pick is hidden from the game while the menu is open, so pick one the game doesn't use (a letter like W still moves you as it opens the menu). It is kept in `protagonist-swap.ini` as `menu_key`, where you can also set it by hand. The controller's RB + D-pad Right stays as it is.
 
 **The list of everyone:**
 
@@ -145,7 +152,7 @@ A save made as another character keeps that character's clothes as the protagoni
 - **After changing character, the wardrobe needs one save and load** before it applies outfits to the new character (step 3 above). Without it, the wardrobe shows the outfit but does not put it on, and body armour does not show on the character.
 - **Jason's side is newer and less tested than Lucia's.**
 - Not every outfit of every character has been checked; some may look odd.
-- On CNF, a **PlayStation controller's** D-pad still reaches the game while the menu is open (CNF reads those pads its own way). Xbox pads and the keyboard are fine.
+- On CNF and VODKA, a **PlayStation controller's** D-pad may still reach the game while the menu is open (they read those pads their own way). Xbox pads and the keyboard are fine.
 - On Darner in **exclusive fullscreen** the menu may not show; windowed or borderless is fine.
 - If you set Lucia or Jason back to themselves on an older version and they look wrong after updating: pick any character for them once in F5, then switch back.
 - **Swap places** is new: seen working with Vicki and Mandy in place of Lucia. Jason's side works the same way but has not been played yet.
@@ -153,6 +160,11 @@ A save made as another character keeps that character's clothes as the protagoni
 - **With their own body, the game's wardrobe is not used** (see "Their own body"). Dress the character from the Outfit row in F5.
 - **After switching between Lucia and Jason** with their own body on both, if a bar looks wrong, save and load once.
 - **A change of Body or Moves applies after a load**, not at once.
+
+## New in alpha 2.2
+
+- **VODKA support:** the mod now comes with an installer for VODKA (`Install for VODKA.cmd`); it loads from VODKA's `mods` folder.
+- **Pick your own menu key:** a new **Menu key** row in the menu sets the key that opens it, if F5 is taken by something else. (Thanks to Helvetica for asking.)
 
 ## New in alpha 2.1
 

@@ -28,7 +28,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_F5, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows_sys::Win32::UI::Input::XboxController::{
     XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
@@ -65,6 +65,13 @@ pub fn is_open() -> bool {
 /// Whether the picker is open: every key, and the mouse wheel, is the menu's then.
 pub fn picking() -> bool {
     OPEN.load(Relaxed) && PICK.load(Relaxed) != 0
+}
+
+/// Alpha 2.2: the "Menu key" row waits for the new key; every key is the menu's then.
+static CAPTURE: AtomicBool = AtomicBool::new(false);
+
+pub fn capturing() -> bool {
+    OPEN.load(Relaxed) && CAPTURE.load(Relaxed)
 }
 
 // The colours: one neutral ramp for the surfaces and the three kinds of text, the mod's pink
@@ -118,6 +125,7 @@ enum Item {
     Moves(usize),
     Places,
     Mod,
+    MenuKey,
 }
 
 /// The items under a lead's "plays as": none while the lead is themselves; the body switch only
@@ -142,7 +150,7 @@ fn items() -> Vec<Item> {
         list.push(Item::Plays(lead));
         list.extend(under(lead));
     }
-    list.extend([Item::Places, Item::Mod]);
+    list.extend([Item::Places, Item::Mod, Item::MenuKey]);
     list
 }
 
@@ -167,7 +175,7 @@ fn layout() -> (Vec<(Item, RECT)>, Vec<RECT>, i32) {
         rows.extend(under(lead).into_iter().map(|it| (it, ROW_H)));
         card(rows, &mut y);
     }
-    card(vec![(Item::Places, ROW_H), (Item::Mod, ROW_H)], &mut y);
+    card(vec![(Item::Places, ROW_H), (Item::Mod, ROW_H), (Item::MenuKey, ROW_H)], &mut y);
     (places, cards, y + FOOT_H)
 }
 
@@ -237,6 +245,7 @@ fn item_text(item: Item) -> (&'static str, String) {
         ),
         Item::Places => ("Swap places", on_off(settings::swap_places())),
         Item::Mod => ("Mod", on_off(!settings::restore())),
+        Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
     }
 }
 
@@ -275,6 +284,17 @@ fn item_help(item: Item) -> String {
             }
         }
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
+        Item::MenuKey => {
+            if CAPTURE.load(Relaxed) {
+                if PAD.load(Relaxed) {
+                    "Press the new key on the keyboard (B: keep the old one)".into()
+                } else {
+                    "Press the new key for this menu (Escape: keep the old one)".into()
+                }
+            } else {
+                "The key that opens this menu; Enter to change it".into()
+            }
+        }
     }
 }
 
@@ -322,6 +342,10 @@ fn change(item: Item, step: i32) {
         Item::Mod => {
             settings::set_restore(!settings::restore());
             crate::log(&format!("menu: mod {}", if settings::restore() { "OFF" } else { "ON" }));
+        }
+        Item::MenuKey => {
+            CAPTURE.store(true, Relaxed);
+            crate::log("menu: waiting for a new menu key");
         }
     }
 }
@@ -653,7 +677,7 @@ unsafe fn paint(hwnd: HWND) {
         if pad {
             d.hint_right(WIDTH - EDGE, 14, &["RB", "\u{2192}"], "Close");
         } else {
-            d.hint_right(WIDTH - EDGE, 14, &["F5"], "Close");
+            d.hint_right(WIDTH - EDGE, 14, &[settings::menu_key_name().as_str()], "Close");
         }
         for card in &cards {
             d.round(*card, 8, CARD, None);
@@ -803,9 +827,13 @@ pub fn run() {
     }
     OVERLAY.store(hwnd as usize, Relaxed);
     unsafe { SetLayeredWindowAttributes(hwnd, 0, 242, LWA_ALPHA) };
-    crate::log("menu ready: F5 (or RB + D-pad Right on an Xbox pad) opens it");
+    crate::log(&format!("menu ready: {} (or RB + D-pad Right on an Xbox pad) opens it", settings::menu_key_name()));
 
     let mut keys_before = [false; 6];
+    // The "Menu key" row's wait (alpha 2.2): which keys were down last frame, and whether the
+    // first frame of the wait has passed.
+    let mut cap_before = [false; 256];
+    let mut cap_armed = false;
     // Research (test 7): F6 starts a search of the game's memory (`wears::research_scan`).
     let mut f6_before = false;
     // The picker's other keys: Escape, Backspace, Page Up, Page Down, Space, then A to Z and 0 to 9.
@@ -832,7 +860,7 @@ pub fn run() {
         }
         let front = foreground_is_ours();
         // The keyboard: edges of F5, the arrows and Enter (our own reads, not the hidden ones).
-        let vks = [VK_F5, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN];
+        let vks = [settings::menu_key(), VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_RETURN];
         let mut pressed = [false; 6];
         for (i, vk) in vks.iter().enumerate() {
             let down = unsafe { GetAsyncKeyState(i32::from(*vk)) } as u16 & 0x8000 != 0;
@@ -871,7 +899,11 @@ pub fn run() {
         if front && f6 && !f6_before {
         }
         f6_before = f6;
-        let toggle = pressed[0] || (front && pad & XINPUT_GAMEPAD_RIGHT_SHOULDER != 0 && pad_new & XINPUT_GAMEPAD_DPAD_RIGHT != 0);
+        let pad_toggle = front && pad & XINPUT_GAMEPAD_RIGHT_SHOULDER != 0 && pad_new & XINPUT_GAMEPAD_DPAD_RIGHT != 0;
+        // A menu key the picker also uses (a letter, a digit, Space, Backspace, Page Up/Down) is
+        // the picker's while it is open: it types into the search, it does not close the menu.
+        let key_is_pickers = picking() && more.contains(&settings::menu_key());
+        let toggle = (pressed[0] && !key_is_pickers) || pad_toggle;
         let mut dirty = false;
         // The hints name the keys of what was used last.
         let by_pad = front && pad_new != 0;
@@ -879,7 +911,42 @@ pub fn run() {
         if (by_pad || by_keys) && PAD.swap(by_pad, Relaxed) != by_pad {
             dirty = true;
         }
-        if toggle {
+        if !capturing() {
+            cap_armed = false;
+        }
+        if capturing() {
+            // The "Menu key" row waits: the first key newly pressed becomes the menu key;
+            // Escape (or B, or RB + D-pad Right) keeps the old one. The first frame only notes what
+            // is held already. A key pressed with Alt, Ctrl or a Windows key held (Alt+Tab, Alt+F4)
+            // is a shortcut, not a choice.
+            let mut got = None;
+            let mut cancel = more_pressed[0] || pad_on(XINPUT_GAMEPAD_B) || pad_toggle;
+            let mods = [0x11, 0x12, 0x5B, 0x5C].iter().any(|vk| unsafe { GetAsyncKeyState(*vk) } as u16 & 0x8000 != 0);
+            for vk in 0x08u16..=0xFE {
+                let down = unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000 != 0;
+                let edge = cap_armed && front && !mods && down && !cap_before[usize::from(vk)];
+                cap_before[usize::from(vk)] = down;
+                if edge {
+                    if vk == 0x1B {
+                        cancel = true;
+                    } else if got.is_none() && settings::key_allowed(vk) {
+                        got = Some(vk);
+                    }
+                }
+            }
+            cap_armed = true;
+            if let Some(k) = got {
+                settings::set_menu_key(k);
+                // The new key is held right now: not a press of the menu key.
+                keys_before[0] = true;
+                CAPTURE.store(false, Relaxed);
+                crate::log(&format!("menu: the menu key is now {}", settings::menu_key_name()));
+                dirty = true;
+            } else if cancel {
+                CAPTURE.store(false, Relaxed);
+                dirty = true;
+            }
+        } else if toggle {
             let open = !OPEN.load(Relaxed);
             OPEN.store(open, Relaxed);
             PICK.store(0, Relaxed);
