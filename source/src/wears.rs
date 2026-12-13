@@ -1851,6 +1851,11 @@ unsafe extern "C" fn dress_called(regs: *mut Regs) {
 /// mod's own thread), so the game's own peds of that character stay as they were.
 const RECORD_IDENTITY: usize = 0x174;
 const RECORD_BRAWL: usize = 0x25c;
+/// Voice / audio hashes on a ped model record (`CPedModelInfo`):
+///   +0x1fc: primary dialogue/audio name hash (e.g. `lucia`, `jason`, `cal`, `ambient_male`)
+///   +0x218: ambient voice / voice group hash
+///   +0x268, +0x26c: secondary / vocalization audio hashes
+const RECORD_VOICE: [usize; 4] = [0x1fc, 0x218, 0x268, 0x26c];
 /// The identity each lead's own record must hold: checked before anything is written.
 const LEAD_IDENTITY: [u32; 2] = [0xd058_819f, 0x072b_3ff4];
 /// Test 24: was 3 s. The user saw (2026-12-09) the lead switched TO after a load come up with a red
@@ -1932,11 +1937,12 @@ fn body_lend(lead: &Lead) {
         if done { "written, kept while the lead is built from that model" } else { "COULD NOT BE WRITTEN" }
     ));
     // TEST 25: the further words the ini names (`lend_extra`), from the lead's record too.
+    // Voice fields (`RECORD_VOICE`) are handled separately below via `settings::voice`.
     let other_kept: Vec<(usize, u32)> = lent[1 - lead.index].as_ref().filter(|l| l.record == other).map(|l| l.extra.clone()).unwrap_or_default();
     let mut extra = Vec::new();
     let mut said = Vec::new();
     for off in settings::lend_extra() {
-        if off == RECORD_IDENTITY || off == RECORD_BRAWL || off >= 0x2a0 || off % 4 != 0 {
+        if off == RECORD_IDENTITY || off == RECORD_BRAWL || RECORD_VOICE.contains(&off) || off >= 0x2a0 || off % 4 != 0 {
             continue;
         }
         let Some(mine) = mem::u32(own + off) else { continue };
@@ -1946,6 +1952,36 @@ fn body_lend(lead: &Lead) {
             extra.push((off, theirs));
             said.push(format!("+{off:#x} {theirs:08x}->{mine:08x}"));
         }
+    }
+    // Voice swap on `body: theirs`: keep the character's own voice words when voice == theirs (2),
+    // or lend the lead's own (0) / the other lead's (1) voice words.
+    let voice_choice = settings::voice(lead.index);
+    let voice_src = match voice_choice {
+        0 => Some((own, "the lead's own")),
+        1 => Some(LEADS[1 - lead.index].record.load(Relaxed))
+            .filter(|r| *r >= 0x1_0000)
+            .map(|r| (r, "the other lead's"))
+            .or(Some((own, "the lead's own (other lead not known yet)"))),
+        _ => None,
+    };
+    if let Some((src_rec, vwhose)) = voice_src {
+        let mut vsaid = Vec::new();
+        for off in RECORD_VOICE {
+            let Some(want) = mem::u32(src_rec + off) else { continue };
+            let theirs = other_kept.iter().find(|e| e.0 == off).map(|e| e.1).or_else(|| mem::u32(other + off));
+            let Some(theirs) = theirs else { continue };
+            if mem::write_u32(other + off, want) {
+                extra.push((off, theirs));
+                vsaid.push(format!("+{off:#x} {theirs:08x}->{want:08x}"));
+            }
+        }
+        say(format_args!("{}: voice (body: theirs): {vwhose}: {}", lead.name, vsaid.join(" ")));
+    } else {
+        let kept_desc: Vec<String> = RECORD_VOICE
+            .iter()
+            .filter_map(|&off| mem::u32(other + off).map(|v| format!("+{off:#x}={v:08x}")))
+            .collect();
+        say(format_args!("{}: voice (body: theirs): the character's own (kept {})", lead.name, kept_desc.join(" ")));
     }
     say(format_args!("{}: body: theirs: test 25: {} further words lent: {}", lead.name, said.len(), if said.is_empty() { "none (lend_extra is empty)".to_string() } else { said.join(" ") }));
     lent[lead.index] = Some(Lent { record: other, identity: their_identity, brawl: their_brawl, extra, when: std::time::Instant::now() });
@@ -2012,6 +2048,122 @@ fn own_moves(lead: &Lead, active: bool) {
     }
 }
 
+/// Voice swap on a lead's OWN body (and when a lead plays as themselves with the other lead's
+/// voice): swaps the four `RECORD_VOICE` words on the lead's own model record just before the
+/// ped is built, keeping the originals to restore whenever voice is set back to own or mod is off.
+static OWN_VOICE: Mutex<[Option<[u32; 4]>; 2]> = Mutex::new([None, None]);
+
+fn read_voice_words(record: usize) -> Option<[u32; 4]> {
+    Some([
+        mem::u32(record + RECORD_VOICE[0])?,
+        mem::u32(record + RECORD_VOICE[1])?,
+        mem::u32(record + RECORD_VOICE[2])?,
+        mem::u32(record + RECORD_VOICE[3])?,
+    ])
+}
+
+fn write_voice_words(record: usize, words: [u32; 4]) -> bool {
+    let mut ok = true;
+    for (i, &off) in RECORD_VOICE.iter().enumerate() {
+        ok &= mem::write_u32(record + off, words[i]);
+    }
+    ok
+}
+
+fn own_voice(lead: &Lead, active: bool) {
+    let own = lead.record.load(Relaxed);
+    if own < 0x1_0000 {
+        return;
+    }
+    let Ok(mut kept) = OWN_VOICE.lock() else { return };
+    let original = |i: usize, kept: &[Option<[u32; 4]>; 2]| -> Option<[u32; 4]> {
+        kept[i].or_else(|| Some(LEADS[i].record.load(Relaxed)).filter(|r| *r >= 0x1_0000).and_then(read_voice_words))
+    };
+    let Some(mine) = original(lead.index, &kept) else { return };
+    // Read the character's original voice (respecting `STAND_IN_VOICE` if we already traded voices with them).
+    let their_original = |other_rec: usize| -> Option<[u32; 4]> {
+        if let Ok(st) = STAND_IN_VOICE.lock() {
+            if let Some((rec, orig)) = st[lead.index] {
+                if rec == other_rec {
+                    return Some(orig);
+                }
+            }
+        }
+        read_voice_words(other_rec)
+    };
+    let want = if !active {
+        mine
+    } else {
+        match settings::voice(lead.index) {
+            1 => original(1 - lead.index, &kept).unwrap_or(mine),
+            2 => Some(lead.other_record.load(Relaxed))
+                .filter(|r| *r >= 0x1_0000 && settings::character(lead.index).key != 0)
+                .and_then(their_original)
+                .filter(|w| w[0] != 0)
+                .unwrap_or(mine),
+            _ => mine,
+        }
+    };
+    if want == mine {
+        if kept[lead.index].take().is_some() {
+            write_voice_words(own, mine);
+            say(format_args!("{}: voice: their own again", lead.name));
+        }
+        return;
+    }
+    kept[lead.index] = Some(mine);
+    if write_voice_words(own, want) {
+        say(format_args!(
+            "{}: voice: +0x1fc={:08x} +0x218={:08x} +0x268={:08x} +0x26c={:08x} on their own body",
+            lead.name, want[0], want[1], want[2], want[3]
+        ));
+    }
+}
+
+/// "Swap places" voice trade: when `swap_places = on` (on `body: own`) and `voice == theirs`,
+/// the NPC stand-in who looks like Lucia/Jason also gets Lucia/Jason's original voice hashes,
+/// so the player and the stand-in fully trade voices. Restored when `swap_places` or `mod` is off.
+static STAND_IN_VOICE: Mutex<[Option<(usize, [u32; 4])>; 2]> = Mutex::new([None, None]);
+
+fn stand_in_voice(lead: &Lead, active: bool) {
+    let Ok(mut st) = STAND_IN_VOICE.lock() else { return };
+    let other = lead.other_record.load(Relaxed);
+    let want_trade = active && lead.played() && settings::voice(lead.index) == 2 && other >= 0x1_0000;
+    if !want_trade {
+        if let Some((rec, orig)) = st[lead.index].take() {
+            write_voice_words(rec, orig);
+            say(format_args!("swap places: {}'s stand-in voice restored", lead.name));
+        }
+        return;
+    }
+    // If the swapped character changed, restore the previous character's record first.
+    if let Some((prev_rec, prev_orig)) = st[lead.index] {
+        if prev_rec != other {
+            write_voice_words(prev_rec, prev_orig);
+            st[lead.index] = None;
+        } else {
+            return; // already traded
+        }
+    }
+    // Get the lead's original voice hashes (from OWN_VOICE if already swapped, else live record).
+    let lead_orig = OWN_VOICE
+        .lock()
+        .ok()
+        .and_then(|k| k[lead.index])
+        .or_else(|| Some(lead.record.load(Relaxed)).filter(|r| *r >= 0x1_0000).and_then(read_voice_words));
+    let (Some(lead_words), Some(their_words)) = (lead_orig, read_voice_words(other)) else { return };
+    if write_voice_words(other, lead_words) {
+        st[lead.index] = Some((other, their_words));
+        say(format_args!(
+            "swap places: {}'s stand-in gets {}'s voice (+0x1fc={:08x} +0x218={:08x})",
+            settings::character(lead.index).name,
+            lead.name,
+            lead_words[0],
+            lead_words[1]
+        ));
+    }
+}
+
 /// Entry of the routine that builds a ped dressed: `ecx` the model number, `rdx` the appearance.
 unsafe extern "C" fn build_entered(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
@@ -2020,6 +2172,7 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
     let Some(lead) = LEADS.iter().find(|l| l.known() && l.number.load(Relaxed) == number) else {
         // "Swap places": a ped of the character a lead plays as.
         if let Some(lead) = LEADS.iter().find(|l| l.played() && number != NO_MODEL as usize && l.other_number.load(Relaxed) == number) {
+            stand_in_voice(lead, true);
             swap_in(lead, regs, "built", 0);
         }
         return;
@@ -2030,6 +2183,8 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
         body_give_back(Some(lead.index), false);
     }
     own_moves(lead, !(wearing && lead.body_theirs()) && !settings::restore());
+    own_voice(lead, !(wearing && lead.body_theirs()) && !settings::restore());
+    stand_in_voice(lead, !settings::restore());
     if wearing && lead.body_theirs() {
         // "Body: theirs": the model's number is the character's, the look the one picked.
         let (other, look) = (lead.other_number.load(Relaxed) as u64, lead.look.load(Relaxed) as u64);

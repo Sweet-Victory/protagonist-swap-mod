@@ -123,6 +123,7 @@ enum Item {
     Wardrobe(usize),
     Body(usize),
     Moves(usize),
+    Voice(usize),
     Places,
     Mod,
     MenuKey,
@@ -133,14 +134,15 @@ enum Item {
 fn under(lead: usize) -> Vec<Item> {
     let key = settings::character(lead).key;
     if key == 0 {
-        // Alpha 2.1: a lead as themselves can still fight like the other lead.
-        return vec![Item::Moves(lead)];
+        // Alpha 2.1: a lead as themselves can still fight or speak like the other lead.
+        return vec![Item::Moves(lead), Item::Voice(lead)];
     }
     let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead)];
     if settings::BODY_SWITCH && !settings::LEAD_KEYS.contains(&key) {
         list.push(Item::Body(lead));
     }
     list.push(Item::Moves(lead));
+    list.push(Item::Voice(lead));
     list
 }
 
@@ -243,6 +245,14 @@ fn item_text(item: Item) -> (&'static str, String) {
                 _ => format!("{}'s", lead_name(lead)),
             },
         ),
+        Item::Voice(lead) => (
+            "Voice",
+            match settings::voice(lead) {
+                1 => format!("{}'s", lead_name(1 - lead)),
+                2 if settings::character(lead).key != 0 => "Theirs".into(),
+                _ => format!("{}'s", lead_name(lead)),
+            },
+        ),
         Item::Places => ("Swap places", on_off(settings::swap_places())),
         Item::Mod => ("Mod", on_off(!settings::restore())),
         Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
@@ -275,6 +285,11 @@ fn item_help(item: Item) -> String {
             1 => format!("Fights like {}; after a load", lead_name(1 - lead)),
             2 => format!("Fights as {} does in the game; after a load", short_name(lead)),
             _ => format!("Fights like {}; after a load", lead_name(lead)),
+        },
+        Item::Voice(lead) => match settings::voice(lead) {
+            1 => format!("Speaks with {}'s voice; after a load", lead_name(1 - lead)),
+            2 if settings::character(lead).key != 0 => format!("Speaks with {}'s own voice; after a load", short_name(lead)),
+            _ => format!("Speaks with {}'s voice; after a load", lead_name(lead)),
         },
         Item::Places => {
             if settings::swap_places() {
@@ -334,6 +349,12 @@ fn change(item: Item, step: i32) {
         Item::Moves(lead) => {
             settings::set_moves(lead, (i32::from(settings::moves(lead)) + step).rem_euclid(3) as u8);
             crate::log(&format!("menu: {}'s moves: {}", lead_name(lead), ["their own", "the other lead's", "the character's"][settings::moves(lead) as usize]));
+        }
+        Item::Voice(lead) => {
+            let modes = if settings::character(lead).key != 0 { 3 } else { 2 };
+            let cur = i32::from(settings::voice(lead)).min(modes - 1);
+            settings::set_voice(lead, (cur + step).rem_euclid(modes) as u8);
+            crate::log(&format!("menu: {}'s voice: {}", lead_name(lead), ["their own", "the other lead's", "the character's"][settings::voice(lead) as usize]));
         }
         Item::Places => {
             settings::set_swap_places(!settings::swap_places());

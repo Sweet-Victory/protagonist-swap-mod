@@ -118,6 +118,9 @@ pub const BODY_SWITCH: bool = true;
 /// TEST 22: whose moves (the brawling style) a lead built from a character's model gets:
 /// 0 the lead's own, 1 the other lead's, 2 the character's own. See `wears::body_lend`.
 static MOVES: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
+/// Whose voice (ambient speech, reactions, pain) a lead uses:
+/// 0 the lead's own, 1 the other lead's, 2 the character's own. Defaults to 2 (character's own).
+static VOICE: [AtomicU8; LEADS] = [AtomicU8::new(2), AtomicU8::new(2)];
 
 /// Alpha 2.2: the key that opens and closes the menu (`menu_key` in the file: F1 to F12, or a
 /// Windows virtual-key code like 0x77). F5 unless the file says otherwise.
@@ -179,6 +182,20 @@ pub fn moves(lead: usize) -> u8 {
 
 fn moves_text(lead: usize) -> &'static str {
     ["own", "other", "theirs"][moves(lead) as usize]
+}
+
+pub fn voice(lead: usize) -> u8 {
+    VOICE[lead].load(Relaxed).min(2)
+}
+
+fn voice_text(lead: usize) -> &'static str {
+    ["own", "other", "theirs"][voice(lead) as usize]
+}
+
+pub fn set_voice(lead: usize, voice: u8) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    VOICE[lead].store(voice.min(2), Relaxed);
+    save();
 }
 
 /// TEST 25: further words of a lead's model record (offsets) lent with Body: Theirs, from the ini
@@ -293,6 +310,7 @@ const HEAD: &str = "\
 ; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
 ; lucia_body, jason_body: own (the lead keeps their own skeleton and wears the character's look) or theirs (EXPERIMENTAL: the lead is built from the character's own model; shows after a load).
 ; lucia_moves, jason_moves: with body theirs, whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
+; lucia_voice, jason_voice: whose voice the lead uses: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
 ; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. F5 by default.
 ; lucia_recent, jason_recent: the characters last picked, kept by the mod for the picker.
 ; lucia_was_swapped, jason_was_swapped: kept by the mod (yes once that lead has played as someone else: only then is their own look given back).
@@ -305,7 +323,7 @@ pub fn file() -> Option<PathBuf> {
 fn text_now() -> String {
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
+        "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nlucia_voice = {}\r\njason_voice = {}\r\nmenu_key = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
         if restore() { "off" } else { "on" },
         character(0).id,
         look(0),
@@ -320,6 +338,8 @@ fn text_now() -> String {
         body_text(1),
         moves_text(0),
         moves_text(1),
+        voice_text(0),
+        voice_text(1),
         menu_key_name(),
         lend_extra_text(),
         recent_text(0),
@@ -384,6 +404,14 @@ pub fn reload() -> Option<String> {
                     "other" => 1,
                     "theirs" => 2,
                     _ => 0,
+                },
+                Relaxed,
+            ),
+            "lucia_voice" | "jason_voice" => VOICE[usize::from(k == "jason_voice")].store(
+                match v.as_str() {
+                    "own" => 0,
+                    "other" => 1,
+                    _ => 2,
                 },
                 Relaxed,
             ),
