@@ -28,11 +28,13 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
+    GetAsyncKeyState, VK_BACK, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB,
+    VK_UP,
 };
 use windows_sys::Win32::UI::Input::XboxController::{
     XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_DPAD_DOWN, XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT,
-    XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_X, XINPUT_GAMEPAD_Y, XINPUT_STATE, XInputGetState,
+    XINPUT_GAMEPAD_DPAD_UP, XINPUT_GAMEPAD_LEFT_SHOULDER, XINPUT_GAMEPAD_RIGHT_SHOULDER, XINPUT_GAMEPAD_X,
+    XINPUT_GAMEPAD_Y, XINPUT_STATE, XInputGetState,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DispatchMessageW, EnumWindows, GetClientRect,
@@ -233,7 +235,14 @@ fn item_text(item: Item) -> (&'static str, String) {
             let look = if n == 0 { settings::look(lead) } else { settings::look(lead).min(n - 1) };
             ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
         }
-        Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
+        Item::Wardrobe(lead) => (
+            "Wardrobe",
+            if settings::body_theirs(lead) {
+                format!("Off (needs {}'s body)", lead_name(lead))
+            } else {
+                on_off(settings::wardrobe(lead) != Wardrobe::Off)
+            },
+        ),
         Item::Body(lead) => ("Body", if settings::body_theirs(lead) { "Theirs".into() } else { format!("{}'s own", lead_name(lead)) }),
         Item::Moves(lead) => (
             "Moves",
@@ -258,7 +267,9 @@ fn item_help(item: Item) -> String {
             n => format!("One of {}'s own {n} outfits", short_name(lead)),
         },
         Item::Wardrobe(lead) => {
-            if settings::wardrobe(lead) == Wardrobe::Off {
+            if settings::body_theirs(lead) {
+                format!("Game outfits only work on {}'s own body (change Body, then save & load)", lead_name(lead))
+            } else if settings::wardrobe(lead) == Wardrobe::Off {
                 format!("{} stays in the outfit above", short_name(lead))
             } else {
                 format!("Clothes from the game's wardrobe and shops go on {}", short_name(lead))
@@ -605,6 +616,7 @@ unsafe fn paint(hwnd: HWND) {
         let all = lines(lead, &typed);
         let list = entries(&all);
         let at = PICK_AT.load(Relaxed).min(list.len().saturating_sub(1));
+        let can_preview = crate::wears::can_live_preview(lead);
         d.text(head, At::Left, ["Lucia plays as", "Jason plays as"][lead], TEXT, title);
         d.hint_right(WIDTH - EDGE, 14, &[if pad { "B" } else { "Esc" }], "Back");
         // The search: what is typed and the accent's caret, or the one word that says what it is.
@@ -637,14 +649,18 @@ unsafe fn paint(hwnd: HWND) {
                     }
                     let name = if *i == 0 { ["Herself", "Himself"][lead] } else { roster[*i].name };
                     d.text(inner, At::Left, name, if is_here { TEXT } else { SECOND }, d.normal);
-                    let meta = if *i == settings::character_index(lead) {
-                        "Playing now"
+                    let (meta, meta_color) = if *i == settings::committed_character_index(lead) {
+                        ("Playing now", MUTED)
+                    } else if settings::preview_index(lead) == Some(*i) {
+                        (if crate::wears::is_applied(lead) { "Previewing" } else { "Loading..." }, ACCENT)
                     } else if settings::other_kind(lead, *i) && settings::group(lead, *i) != Group::Other {
-                        "Experimental"
+                        ("Experimental", MUTED)
+                    } else if is_here && can_preview && (pad || settings::menu_key() != VK_TAB) {
+                        (if pad { "LB to preview" } else { "Tab to preview" }, ACCENT)
                     } else {
-                        ""
+                        ("", MUTED)
                     };
-                    d.text(inner, At::Right, meta, MUTED, d.small);
+                    d.text(inner, At::Right, meta, meta_color, d.small);
                 }
             }
         }
@@ -665,11 +681,25 @@ unsafe fn paint(hwnd: HWND) {
         if pad {
             x = d.hint(x, y, &["D-pad"], "Move");
             x = d.hint(x, y, &["X", "Y"], "Group");
-            d.hint(x, y, &["A"], "Choose");
+            if can_preview {
+                x = d.hint(x, y, &["LB"], "Preview");
+            }
+            x = d.hint(x, y, &["A"], "Choose");
         } else {
             x = d.hint(x, y, &["A\u{2013}Z"], "Search");
             x = d.hint(x, y, &["\u{2191}", "\u{2193}"], "Move");
-            d.hint(x, y, &["Enter"], "Choose");
+            if can_preview && settings::menu_key() != VK_TAB {
+                x = d.hint(x, y, &["Tab"], "Preview");
+            }
+            x = d.hint(x, y, &["Enter"], "Choose");
+        }
+        if !can_preview {
+            let note = if settings::body_theirs(lead) {
+                ["Needs Lucia's body", "Needs Jason's body"][lead]
+            } else {
+                ["Lucia not nearby", "Jason not nearby"][lead]
+            };
+            d.text(RECT { left: x, top: y, right: WIDTH - EDGE, bottom: y + 20 }, At::Right, note, MUTED, d.small);
         }
     } else {
         let (places, cards, _) = layout();
@@ -836,6 +866,7 @@ pub fn run() {
     let mut cap_armed = false;
     // Research (test 7): F6 starts a search of the game's memory (`wears::research_scan`).
     let mut f6_before = false;
+    let mut tab_before = false;
     // The picker's other keys: Escape, Backspace, Page Up, Page Down, Space, then A to Z and 0 to 9.
     let mut more: Vec<u16> = vec![VK_ESCAPE, VK_BACK, VK_PRIOR, VK_NEXT, VK_SPACE];
     more.extend(0x41u16..=0x5A);
@@ -873,6 +904,9 @@ pub fn run() {
             more_pressed[i] = front && down && !more_before[i];
             more_before[i] = down;
         }
+        let tab_down = unsafe { GetAsyncKeyState(i32::from(VK_TAB)) } as u16 & 0x8000 != 0;
+        let tab_pressed = front && settings::menu_key() != VK_TAB && tab_down && !tab_before;
+        tab_before = tab_down;
         // The first Xbox pad that answers.
         let mut pad: u16 = 0;
         for user in 0..4 {
@@ -950,6 +984,13 @@ pub fn run() {
             let open = !OPEN.load(Relaxed);
             OPEN.store(open, Relaxed);
             PICK.store(0, Relaxed);
+            if !open {
+                for l in 0..settings::LEADS {
+                    if settings::is_previewing(l) {
+                        settings::clear_preview(l);
+                    }
+                }
+            }
             dirty = true;
         } else if picking() {
             // The picker: letters and digits go into the search, the arrows and the wheel move
@@ -1024,8 +1065,35 @@ pub fn run() {
                 PICK.store(0, Relaxed);
                 dirty = true;
             } else if more_pressed[0] || pad_on(XINPUT_GAMEPAD_B) {
+                if settings::is_previewing(lead) {
+                    settings::clear_preview(lead);
+                    crate::log(&format!("menu: cancelled preview for {}", lead_name(lead)));
+                }
                 PICK.store(0, Relaxed);
                 dirty = true;
+            } else if (tab_pressed || pad_on(XINPUT_GAMEPAD_LEFT_SHOULDER)) && crate::wears::can_live_preview(lead) {
+                if let Some(&(_, i)) = list.get(to) {
+                    if i == settings::committed_character_index(lead) {
+                        if settings::is_previewing(lead) {
+                            settings::clear_preview(lead);
+                            crate::log(&format!(
+                                "menu: preview restored to {} for {}",
+                                settings::character(lead).name,
+                                lead_name(lead)
+                            ));
+                            dirty = true;
+                        }
+                    } else {
+                        settings::set_preview(lead, i);
+                        crate::log(&format!(
+                            "menu: previewing {} for {} (look {})",
+                            settings::character(lead).name,
+                            lead_name(lead),
+                            settings::look(lead)
+                        ));
+                        dirty = true;
+                    }
+                }
             }
         } else if OPEN.load(Relaxed) {
             let list = items();

@@ -1,4 +1,4 @@
-# Protagonist Swap Mod — Alpha 2.2
+# Protagonist Swap Mod — Alpha 2.3
 
 Play the game with **any story character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
 
@@ -160,6 +160,14 @@ A save made as another character keeps that character's clothes as the protagoni
 - **With their own body, the game's wardrobe is not used** (see "Their own body"). Dress the character from the Outfit row in F5.
 - **After switching between Lucia and Jason** with their own body on both, if a bar looks wrong, save and load once.
 - **A change of Body or Moves applies after a load**, not at once.
+
+## New in alpha 2.3
+
+- **Fixed game outfits not applying to Andrea and other characters:** characters whose models share component hashes with Lucia's body list (such as Andrea) no longer have wardrobe, shop, and save outfits rejected; full wardrobe changes that replace hair or many clothing slots are preserved using per-character core body profiling.
+- **Re-basing story and pre-load outfits:** game/story outfits built on Lucia's or Jason's body (before saving & loading, or during missions like Day Release) are automatically re-based onto the swapped character's body instead of reverting to their default look, and stray protagonist or previous-NPC body pieces are stripped cleanly.
+- **Andy moved to Women & hair preserved:** moved Andy from **Experimental** to the main **Women** group (`female`), and preserved non-core hair and default look pieces when re-basing outfits before a save/load refresh.
+- **On-demand live preview (`Tab` / `LB`) for player & companion leads:** press `Tab` (or `LB` on controller) in the character picker to preview the highlighted character live on the active protagonist or nearby companion ped (with **Body** set to **Own**) without saving until confirmed (`Enter`/`A`, or `Esc`/`B` to cancel); shows `Loading...` / `Previewing` status in the row and updates right away via time-based retries and initialized kind-4 look headers (`0xff010404`).
+- **Crash-safe live switching & multi-preview stability:** kept mid-dress, build, and state-apply hook checks strictly read-only (`wearing_ready`), rotated fresh composer states for re-based outfits so multiple consecutive previews never mix models or trigger 0.8s script reload loops, and cleaned up repetitive log output.
 
 ## New in alpha 2.2
 
