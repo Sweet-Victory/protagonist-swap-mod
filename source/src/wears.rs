@@ -790,6 +790,15 @@ impl Lead {
                 let bodiless = pieces.is_some() && of > 0 && !hers && held * 3 < of * 2;
                 let through = match mode {
                     Wardrobe::On => !bodiless,
+                    // A confirmed outfit can keep Vicki's body and still carry a Lucia
+                    // marker. Only allow this when the wardrobe is actually on. The
+                    // story check in insisted also tries Auto while it is off.
+                    Wardrobe::Auto if hers => {
+                        settings::wardrobe(self.index) == Wardrobe::Auto
+                            && settings::character(self.index).id == "vicki"
+                            && !settings::body_theirs(self.index)
+                            && pieces.as_deref().is_some_and(|p| compatible_vicki_mix(p, held, of))
+                    }
                     _ => !hers && !bodiless,
                 };
                 if through {
@@ -995,6 +1004,66 @@ fn swap_in(lead: &Lead, regs: &mut Regs, what: &str, ped: u64) {
 /// Whether `pieces` hold one of Lucia's own body parts.
 fn lucias_body(pieces: &[(u32, u32)]) -> bool {
     pieces.iter().any(|(component, _)| LUCIA_BODY.contains(component))
+}
+
+/// Some mixes kept 26, 28 or 31 of 32 pieces from Vicki's look.
+/// Require at least 24 matches and three quarters of the look. Only the two
+/// observed Lucia markers with this variant may occur, at most once each.
+fn compatible_vicki_mix(pieces: &[(u32, u32)], held: usize, of: usize) -> bool {
+    if held < 24 || held > of || held * 4 < of * 3 || held > pieces.len() {
+        return false;
+    }
+    let mut flags = 0;
+    for &(component, variant) in pieces {
+        if LUCIA_BODY.contains(&component) {
+            let flag = match (component, variant) {
+                (0xc4a5_0ff5, 0x44e2_1c90) => 1,
+                (0x5ba5_864b, 0x44e2_1c90) => 2,
+                _ => return false,
+            };
+            if flags & flag != 0 {
+                return false;
+            }
+            flags |= flag;
+        }
+    }
+    flags != 0
+}
+
+#[cfg(test)]
+mod vicki_wardrobe_tests {
+    use super::*;
+
+    #[test]
+    fn vicki_mixed_outfits_allow_only_observed_variants() {
+        let mut parts: Pieces = (0..31).map(|n| (n, 1)).collect();
+        assert!(!compatible_vicki_mix(&parts, 31, 32));
+        parts.push((0xc4a5_0ff5, 0x44e2_1c90));
+        assert!(lucias_body(&parts));
+        for held in [31, 30, 28, 27, 26, 24] {
+            assert!(compatible_vicki_mix(&parts, held, 32));
+        }
+        parts.push((0x5ba5_864b, 0x44e2_1c90));
+        assert!(compatible_vicki_mix(&parts, 30, 32));
+        parts.swap_remove(31);
+        assert!(compatible_vicki_mix(&parts, 30, 32));
+        parts.push((0xc4a5_0ff5, 0x1234));
+        assert!(!compatible_vicki_mix(&parts, 30, 32));
+        parts.pop();
+        parts.push((0x5ba5_864b, 0x44e2_1c90));
+        assert!(!compatible_vicki_mix(&parts, 30, 32));
+    }
+
+    #[test]
+    fn native_or_incomplete_body_is_never_treated_as_a_vicki_mix() {
+        let mut parts: Pieces = (0..31).map(|n| (n, 1)).collect();
+        parts.push((0xc4a5_0ff5, 0x44e2_1c90));
+        for (held, of) in [(0, 0), (4, 32), (23, 32), (25, 34), (5, 5), (31, 30), (33, 34)] {
+            assert!(!compatible_vicki_mix(&parts, held, of));
+        }
+        parts.push((LUCIA_BODY[0], 0x44e2_1c90));
+        assert!(!compatible_vicki_mix(&parts, 31, 32));
+    }
 }
 
 /// Whether every one of `pieces` is in an outfit read this session that holds Lucia's own body:
