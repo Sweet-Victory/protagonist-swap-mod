@@ -849,6 +849,13 @@ impl Lead {
             && self.other_number.load(Relaxed) != NO_MODEL as usize
     }
 
+    /// Whether to keep the chosen outfit instead of accepting the game's pieces.
+    fn locks_outfit(&self) -> bool {
+        !settings::restore()
+            && settings::character(self.index).key != 0
+            && (settings::wardrobe(self.index) == Wardrobe::Off || self.body_theirs())
+    }
+
     /// "Body: theirs": the look to put on a ped of the character's model in place of
     /// `appearance`: the look picked, unless what is asked for is that look, one of the
     /// character's own ordinary looks (the game's own ped of that character keeps its looks),
@@ -1300,6 +1307,15 @@ static ADDED: Mutex<(u32, Vec<(u64, u32)>)> = Mutex::new((0, Vec::new()));
 /// How many times this session the surroundings of the marker piece's source were written.
 static FOLLOWED: AtomicU64 = AtomicU64::new(0);
 
+/// The game may keep using the same state handle after the wardrobe is turned
+/// back on. Only release a guard belonging to the lead whose settings changed.
+pub(crate) fn discard_preset_state(lead: usize) {
+    let _ = KEPT_STATE.fetch_update(Relaxed, Relaxed, |state| {
+        (state >> 32 == lead as u64 + 1).then_some(0)
+    });
+    LEADS[lead].skin_retry.store(0, Relaxed);
+}
+
 unsafe extern "C" fn piece_added(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
     let from = regs.ret.wrapping_sub(BASE.load(Relaxed) as u64);
@@ -1309,7 +1325,7 @@ unsafe extern "C" fn piece_added(regs: *mut Regs) {
     if guarded != 0 && regs.rdx as u32 == guarded as u32 && NEUTRAL[0].load(Relaxed) != 0 {
         let lead = &LEADS[((guarded >> 32) as usize).saturating_sub(1).min(LEADS.len() - 1)];
         let held = lead.wearing_pieces.lock().map(|worn| worn.contains(&piece)).unwrap_or(true);
-        if !held {
+        if !held && lead.locks_outfit() && KEPT_STATE.load(Relaxed) == guarded {
             if KEPT_OUT_SAID.fetch_add(1, Relaxed) < 60 {
                 say(format_args!(
                     "{} wears: the game adds {:08x}:{:08x} by itself to the outfit it is putting together (state {:#x}, from game+{from:#x}); the look picked in F5 does not hold it and the wardrobe is OFF: kept out",
@@ -1669,7 +1685,7 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
     // the other states are emptied and the first of them is given the worn look's remaining
     // pieces. Base and items together are then the look picked in F5, piece for piece.
     for lead in &LEADS {
-        if !lead.known() || !lead.wearing() || (settings::wardrobe(lead.index) != Wardrobe::Off && !lead.body_theirs()) {
+        if !lead.known() || !lead.wearing() || !lead.locks_outfit() {
             continue;
         }
         let worn: Pieces = lead.wearing_pieces.lock().map(|p| p.clone()).unwrap_or_default();
@@ -2091,6 +2107,7 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
         lead.loaded.store(false, Relaxed);
         // The base skin's look went with the session before: made again at the first request.
         lead.skin_made.store(false, Relaxed);
+        lead.skin_retry.store(0, Relaxed);
         lead.skin_stale.store(true, Relaxed);
         // "Swap places": the lead's own look for the character's model, asked for at once too.
         lead.stand_in_asked.store(false, Relaxed);
@@ -2125,9 +2142,8 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
     for lead in &LEADS {
         // The base skin, made a moment ago and not taken in that frame: asked again, every
         // tenth frame, until it is taken or the count runs out.
-        let left = lead.skin_retry.load(Relaxed);
-        if left > 0 {
-            lead.skin_retry.store(left - 1, Relaxed);
+        // A separate load and store could put back a retry just cancelled by the menu.
+        if let Ok(left) = lead.skin_retry.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)) {
             if left % 10 == 0 && lead.skin_worn.load(Relaxed) && lead.dress_player(lead.look.load(Relaxed), "the base skin, again") {
                 lead.skin_retry.store(0, Relaxed);
             }
@@ -2599,4 +2615,37 @@ pub fn code_ready(base: usize) -> bool {
         && check(CREATE_PLAYER, &CREATE_PLAYER_PROLOGUE)
         && call(WRAPPER_DRESS_SITE, APPLY_OUTFIT)
         && call(EVERY_FRAME_SITE, EVERY_FRAME_TARGET)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wardrobe_releases_only_its_own_preset() {
+        // F5 picks a look and turns the wardrobe off. Simulate its guarded state
+        // and a pending base skin retry without loading the game.
+        settings::set_look(0, 1);
+        assert_eq!(settings::wardrobe(0), Wardrobe::Off);
+        let guarded = (1u64 << 32) | 42;
+        KEPT_STATE.store(guarded, Relaxed);
+        LEADS[0].skin_retry.store(60, Relaxed);
+
+        settings::set_wardrobe(0, Wardrobe::Off);
+        settings::set_wardrobe(1, Wardrobe::Off);
+        assert_eq!(KEPT_STATE.load(Relaxed), guarded);
+        assert_eq!(LEADS[0].skin_retry.load(Relaxed), 60);
+
+        // Lucia's ON in the menu is Auto. Jason's retry must survive it.
+        LEADS[1].skin_retry.store(30, Relaxed);
+        settings::set_wardrobe(0, Wardrobe::Auto);
+        assert_eq!(KEPT_STATE.load(Relaxed), 0);
+        assert_eq!(LEADS[0].skin_retry.load(Relaxed), 0);
+        assert_eq!(LEADS[1].skin_retry.load(Relaxed), 30);
+
+        settings::set_wardrobe(1, Wardrobe::On);
+        assert_eq!(LEADS[1].skin_retry.load(Relaxed), 0);
+        settings::set_look(0, 0);
+        settings::set_wardrobe(0, Wardrobe::Auto);
+    }
 }

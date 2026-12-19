@@ -341,6 +341,20 @@ fn summary() -> String {
     )
 }
 
+// A preset belongs to one lead and one set of outfit choices. Compare the
+// effective values so polling an unchanged file leaves the current preset alone.
+type OutfitSettings = (bool, usize, usize, Wardrobe, bool);
+
+fn outfit_settings(lead: usize) -> OutfitSettings {
+    (restore(), character_index(lead), look(lead), wardrobe(lead), body_theirs(lead))
+}
+
+fn release_if_changed(lead: usize, before: OutfitSettings) {
+    if outfit_settings(lead) != before {
+        crate::wears::discard_preset_state(lead);
+    }
+}
+
 /// Reads the file (writing one if there is none). Returns a line for the log when something
 /// changed.
 pub fn reload() -> Option<String> {
@@ -351,6 +365,7 @@ pub fn reload() -> Option<String> {
     }
     let text = std::fs::read_to_string(&path).ok()?;
     let before = summary();
+    let outfits: [_; LEADS] = std::array::from_fn(outfit_settings);
     for line in text.lines() {
         let line = line.split(';').next().unwrap_or("").trim();
         let Some((k, v)) = line.split_once('=') else { continue };
@@ -431,7 +446,8 @@ pub fn reload() -> Option<String> {
     }
     // A file of an earlier version, or one written by hand, with a character for Lucia: she has
     // played as someone else. Kept in the file from here on.
-    for lead in 0..LEADS {
+    for (lead, previous) in outfits.into_iter().enumerate() {
+        release_if_changed(lead, previous);
         if character(lead).key != 0 && !SWAPPED[lead].swap(true, Relaxed) {
             save();
         }
@@ -449,14 +465,17 @@ pub fn reload() -> Option<String> {
 /// the wardrobe on in the menu gives the clothes back to the game. The last of the two wins.
 pub fn set_look(lead: usize, n: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = outfit_settings(lead);
     LOOK[lead].store(n.min(63), Relaxed);
     WARDROBE[lead].store(0, Relaxed);
+    release_if_changed(lead, before);
     save();
 }
 
 /// Another character for a lead: their looks are numbered anew, so the look goes back to 0.
 pub fn set_character(lead: usize, index: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = outfit_settings(lead);
     CHARACTER[lead].store(index.min(roster(lead).len() - 1), Relaxed);
     LOOK[lead].store(0, Relaxed);
     if character(lead).key != 0 {
@@ -468,11 +487,13 @@ pub fn set_character(lead: usize, index: usize) {
             r[lead].truncate(5);
         }
     }
+    release_if_changed(lead, before);
     save();
 }
 
 pub fn set_wardrobe(lead: usize, w: Wardrobe) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = outfit_settings(lead);
     WARDROBE[lead].store(
         match w {
             Wardrobe::Off => 0,
@@ -481,12 +502,15 @@ pub fn set_wardrobe(lead: usize, w: Wardrobe) {
         },
         Relaxed,
     );
+    release_if_changed(lead, before);
     save();
 }
 
 pub fn set_body(lead: usize, theirs: bool) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let before = outfit_settings(lead);
     BODY[lead].store(theirs, Relaxed);
+    release_if_changed(lead, before);
     save();
 }
 
@@ -498,7 +522,11 @@ pub fn set_swap_places(on: bool) {
 
 pub fn set_restore(off: bool) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    RESTORE.store(off, Relaxed);
+    if RESTORE.swap(off, Relaxed) != off {
+        for lead in 0..LEADS {
+            crate::wears::discard_preset_state(lead);
+        }
+    }
     save();
 }
 
