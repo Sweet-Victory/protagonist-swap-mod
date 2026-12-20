@@ -150,6 +150,8 @@ pub struct Lead {
     busy: AtomicBool,
     /// Cleared when a session starts: the look's files are then asked for again.
     loaded: AtomicBool,
+    /// First 8 bytes of the look last passed to `ask_files_once`, cleared at session start.
+    asked_hdr: AtomicU64,
     /// The pieces of the look the lead wears now (the other character's body and clothes), for
     /// the guard against outfits with no body. Empty: not known.
     wearing_pieces: Mutex<Pieces>,
@@ -163,7 +165,10 @@ pub struct Lead {
     skin_worn: AtomicBool,
     skin_made: AtomicBool,
     skin_stale: AtomicBool,
-    skin_retry: AtomicUsize,
+    dress_retry: Mutex<Option<(std::time::Instant, u8)>>,
+    /// Last live in-world protagonist ped and its vtable, validated before any UI read or `dress`.
+    live_ped: AtomicU64,
+    live_vtbl: AtomicU64,
     /// What the every-frame hook last acted on: the character's key, the look, whether off.
     seen: Mutex<Option<(u64, usize, bool)>>,
 }
@@ -188,13 +193,16 @@ impl Lead {
             status: AtomicUsize::new(NOT_YET),
             busy: AtomicBool::new(false),
             loaded: AtomicBool::new(true),
+            asked_hdr: AtomicU64::new(0),
             wearing_pieces: Mutex::new(Vec::new()),
             skin_state: AtomicUsize::new(0),
             skin_files: AtomicUsize::new(0),
             skin_worn: AtomicBool::new(false),
             skin_made: AtomicBool::new(false),
             skin_stale: AtomicBool::new(false),
-            skin_retry: AtomicUsize::new(0),
+            dress_retry: Mutex::new(None),
+            live_ped: AtomicU64::new(0),
+            live_vtbl: AtomicU64::new(0),
             seen: Mutex::new(None),
         }
     }
@@ -217,6 +225,33 @@ pub fn extra_looks(lead: usize) -> usize {
 pub fn status(lead: usize) -> usize {
     let l = &LEADS[lead];
     if l.other.load(Relaxed) == settings::character(lead).key { l.status.load(Relaxed) } else { NOT_YET }
+}
+
+/// Whether `ask_files` must be called for a look: always on a new header or when a kind-4
+/// default look still has an uninitialized state byte (`byte 10 != 1`, e.g. `0xff030404`).
+fn look_needs_ask_files(hdr: u64, kind: u32, prev_hdr: u64) -> bool {
+    hdr == 0 || hdr != prev_hdr || ((kind & 0xff) == 4 && ((kind >> 16) & 0xff) != 1)
+}
+
+/// Checks whether a cached ped pointer still looks like a live ped of the expected model.
+fn ped_slot_valid(ped: u64, expected_vtbl: u64, observed_vtbl: Option<u64>, model_matches: bool) -> bool {
+    ped >= 0x1_0000 && expected_vtbl >= 0x1_0000 && observed_vtbl == Some(expected_vtbl) && model_matches
+}
+
+/// Whether live preview is currently safe and visible on this lead's in-world ped.
+pub fn can_live_preview(lead: usize) -> bool {
+    !settings::body_theirs(lead) && LEADS.get(lead).is_some_and(|l| l.target_ped_peek().is_some())
+}
+
+/// Whether the currently selected/previewed character for `lead` has finished loading in `tick`.
+pub fn is_applied(lead: usize) -> bool {
+    let Some(l) = LEADS.get(lead) else { return false };
+    let key = settings::character(lead).key;
+    if key == 0 {
+        l.other.load(Relaxed) == 0
+    } else {
+        l.other.load(Relaxed) == key && l.status.load(Relaxed) == READY
+    }
 }
 
 fn at(rva: usize) -> usize {
@@ -333,6 +368,16 @@ impl Lead {
         taken
     }
 
+    /// Read-only check: whether this lead currently has a loaded character ready to wear
+    /// (never invokes `take()` / `load_look` from inside dress, build, or state hooks).
+    fn wearing_ready(&self) -> bool {
+        !settings::restore()
+            && settings::character(self.index).key != 0
+            && self.record.load(Relaxed) != 0
+            && self.other.load(Relaxed) != 0
+            && self.status.load(Relaxed) == READY
+    }
+
     /// Takes the character of `key`: counts its looks, takes the one asked for into our 16
     /// bytes, and has the game load that look's files for the lead's model.
     fn take(&self, key: u64) -> bool {
@@ -390,7 +435,7 @@ impl Lead {
         unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look as *mut u8, 12) };
         self.skin_worn.store(skin.is_some(), Relaxed);
         if skin.is_none() {
-            ask_files(self.number.load(Relaxed) as u32, look);
+            self.ask_files_once(look);
             self.note_pieces(look, who);
         }
         self.filed.store(filed as usize, Relaxed);
@@ -414,15 +459,61 @@ impl Lead {
         true
     }
 
-    /// Asks the game to dress the player (if a ped of this lead's model) in `look` at once.
-    fn dress_player(&self, look: usize, what: &str) -> bool {
+    /// Whether `ped + 0x20` holds this lead's model record (or the character's when `body: theirs`).
+    fn matches_ped_model(&self, ped: u64) -> bool {
+        let model = mem::u64(ped as usize + 0x20);
+        let rec = self.record.load(Relaxed);
+        let theirs = self.body_theirs() && {
+            let or = self.other_record.load(Relaxed);
+            or != 0 && model == Some(or as u64)
+        };
+        (rec != 0 && model == Some(rec as u64)) || theirs
+    }
+
+    /// Read-only lookup of this lead's active in-world ped (`is_player`), safe from the UI thread.
+    fn target_ped_peek(&self) -> Option<(u64, bool)> {
         let player = local_player();
-        let model = mem::u64(player as usize + 0x20);
-        let theirs = self.body_theirs() && model == Some(self.other_record.load(Relaxed) as u64);
-        if player == 0 || (model != Some(self.record.load(Relaxed) as u64) && !theirs) {
-            say(format_args!("  the player is not {} now: it shows when the game next dresses them", self.name));
-            return true;
+        if player >= 0x1_0000 && self.matches_ped_model(player) {
+            return Some((player, true));
         }
+        let ped = self.live_ped.load(Relaxed);
+        let vtbl = self.live_vtbl.load(Relaxed);
+        ped_slot_valid(ped, vtbl, mem::u64(ped as usize), self.matches_ped_model(ped)).then_some((ped, false))
+    }
+
+    /// Game-thread lookup of this lead's active in-world ped, refreshing or clearing the cache.
+    fn target_ped(&self) -> Option<(u64, bool)> {
+        let player = local_player();
+        if player >= 0x1_0000 && self.matches_ped_model(player) {
+            if let Some(vtbl) = mem::u64(player as usize).filter(|&v| v >= 0x1_0000) {
+                self.live_ped.store(player, Relaxed);
+                self.live_vtbl.store(vtbl, Relaxed);
+            }
+            return Some((player, true));
+        }
+        let ped = self.live_ped.load(Relaxed);
+        let vtbl = self.live_vtbl.load(Relaxed);
+        if ped_slot_valid(ped, vtbl, mem::u64(ped as usize), self.matches_ped_model(ped)) {
+            Some((ped, false))
+        } else {
+            if ped != 0 {
+                self.live_ped.store(0, Relaxed);
+                self.live_vtbl.store(0, Relaxed);
+            }
+            None
+        }
+    }
+
+    /// Asks the game to dress this lead's live ped (player or nearby companion) in `look` at once.
+    fn dress_player(&self, look: usize, what: &str) -> bool {
+        let Some((ped, is_player)) = self.target_ped() else {
+            say(format_args!(
+                "  no live ped for {} now (player={:#x}): it shows when the game next dresses them",
+                self.name,
+                local_player()
+            ));
+            return true;
+        };
         // SAFETY: two of the game's routines with the arguments its own code gives them.
         let (record_of, dress): (OutfitRecordOf, Dress) = unsafe { (std::mem::transmute(at(OUTFIT_RECORD_OF)), std::mem::transmute(at(DRESS))) };
         // SAFETY: as above, on the game's own thread.
@@ -433,53 +524,106 @@ impl Lead {
         };
         let blocks = [[0u8; 32]; 2];
         // SAFETY: as above; the blocks are ours and empty.
-        let done = unsafe { dress(player, look as *const u8, 2, token, blocks[0].as_ptr(), blocks[1].as_ptr()) };
-        say(format_args!("  the game was asked to dress the player's ped at {player:#x} in {what}: {}", if done != 0 { "taken" } else { "refused" }));
+        let done = unsafe { dress(ped, look as *const u8, 2, token, blocks[0].as_ptr(), blocks[1].as_ptr()) };
+        let kind = mem::u32(look + 8).unwrap_or(0);
+        let status_text = if done != 0 {
+            "taken".to_string()
+        } else {
+            format!("refused (kind {kind:#010x})")
+        };
+        say(format_args!(
+            "  the game was asked to dress {}'s {} ped at {ped:#x} in {what}: {status_text}",
+            self.name,
+            if is_player { "player" } else { "nearby" },
+        ));
         done != 0
+    }
+
+    /// Calls `ask_files` for `look` if its 8-byte header changed or byte 10 isn't initialized yet.
+    fn ask_files_once(&self, look: usize) {
+        let hdr = mem::u64(look).unwrap_or(0);
+        let kind = mem::u32(look + 8).unwrap_or(0);
+        let prev = self.asked_hdr.load(Relaxed);
+        if look_needs_ask_files(hdr, kind, prev) {
+            self.asked_hdr.store(hdr, Relaxed);
+            ask_files(self.number.load(Relaxed) as u32, look);
+        }
     }
 
     /// After a change of the character or of the look, or the mod turned on: the look asked
     /// for is taken into the same 16 bytes, its files asked for, and the player dressed in it.
-    fn put_on(&self) {
-        if !self.wearing() {
+    fn put_on(&self, freshly_taken: bool) {
+        if !self.wearing_ready() {
             return;
         }
-        let Some(other) = lookup(self.other.load(Relaxed)) else {
-            return;
-        };
         let count = self.looks.load(Relaxed).max(1);
         let asked = settings::look(self.index).min(count - 1 + extra_looks(self.index));
-        let skin = if asked == count { self.base_skin(other.number, count, self.filed.load(Relaxed) as u32) } else { None };
-        let index = if skin.is_some() { count } else { asked.min(count - 1) };
-        let new = match skin {
-            Some(made) => made,
-            None => {
-                let (new, under) = look_of(other.number, index);
-                if under as usize != self.filed.load(Relaxed) {
-                    say(format_args!("{} wears: {} has no look {index}: the look stays as it is", self.name, settings::character(self.index).name));
-                    return;
-                }
-                new
+        let (look, index, is_skin) = if freshly_taken {
+            let look = self.look.load(Relaxed);
+            if look == 0 {
+                return;
             }
+            let is_skin = self.skin_worn.load(Relaxed);
+            let index = if is_skin { count } else { asked.min(count - 1) };
+            (look, index, is_skin)
+        } else {
+            let Some(other) = lookup(self.other.load(Relaxed)) else {
+                return;
+            };
+            if self.busy.swap(true, Relaxed) {
+                return;
+            }
+            let skin = if asked == count { self.base_skin(other.number, count, self.filed.load(Relaxed) as u32) } else { None };
+            let index = if skin.is_some() { count } else { asked.min(count - 1) };
+            let new = match skin {
+                Some(made) => made,
+                None => {
+                    let (new, under) = look_of(other.number, index);
+                    if under as usize != self.filed.load(Relaxed) {
+                        self.busy.store(false, Relaxed);
+                        say(format_args!("{} wears: {} has no look {index}: the look stays as it is", self.name, settings::character(self.index).name));
+                        return;
+                    }
+                    new
+                }
+            };
+            let look = self.look.load(Relaxed);
+            if look == 0 {
+                self.busy.store(false, Relaxed);
+                return;
+            }
+            let new_hdr = u64::from_le_bytes([new[0], new[1], new[2], new[3], new[4], new[5], new[6], new[7]]);
+            let same_look = mem::u64(look) == Some(new_hdr) && self.skin_worn.load(Relaxed) == skin.is_some();
+            if !same_look {
+                // SAFETY: the 16 bytes of ours for this lead's look, written on the game's own thread.
+                unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look as *mut u8, 12) };
+                self.skin_worn.store(skin.is_some(), Relaxed);
+            }
+            if skin.is_none() {
+                self.ask_files_once(look);
+                self.note_pieces(look, settings::character(self.index).name);
+            }
+            self.busy.store(false, Relaxed);
+            (look, index, skin.is_some())
         };
-        let look = self.look.load(Relaxed);
-        // SAFETY: the 16 bytes of ours for this lead's look, written on the game's own thread.
-        unsafe { std::ptr::copy_nonoverlapping(new.as_ptr(), look as *mut u8, 12) };
-        self.skin_worn.store(skin.is_some(), Relaxed);
-        if skin.is_none() {
-            ask_files(self.number.load(Relaxed) as u32, look);
-            self.note_pieces(look, settings::character(self.index).name);
-        }
+        let mut shown_look = [0u8; 12];
+        let _ = mem::bytes(look, &mut shown_look);
         say(format_args!(
             "{} wears: the look is now {:02x?} ({}, look {index}{})",
             self.name,
-            &new[..12],
+            &shown_look,
             settings::character(self.index).name,
-            if skin.is_some() { ", the base skin" } else { "" }
+            if is_skin { ", the base skin" } else { "" }
         ));
-        // A look just made is at times not taken in the same frame: asked again for a while.
-        let dressed = self.dress_player(look, if skin.is_some() { "the base skin" } else { "the other look" });
-        self.skin_retry.store(if skin.is_some() && !dressed { 60 } else { 0 }, Relaxed);
+        // A look just made is at times not taken right away: retry briefly via `dress_retry`.
+        let dressed = self.dress_player(look, if is_skin { "the base skin" } else { "the other look" });
+        if let Ok(mut retry) = self.dress_retry.lock() {
+            *retry = if !dressed {
+                Some((std::time::Instant::now() + std::time::Duration::from_millis(200), 10))
+            } else {
+                None
+            };
+        }
     }
 
     /// The look whose files the worn look needs: itself, or for the base skin the character's
@@ -596,6 +740,9 @@ impl Lead {
 
     /// The lead as the game has them again, at once: dressed in their own default look.
     fn take_off(&self) {
+        if let Ok(mut retry) = self.dress_retry.lock() {
+            *retry = None;
+        }
         let own = self.own_look.load(Relaxed);
         if !self.known() || own == 0 {
             return;
@@ -1148,10 +1295,13 @@ fn ready_early() {
         return;
     }
     for lead in &LEADS {
+        if settings::is_previewing(lead.index) {
+            continue;
+        }
         let key = settings::character(lead.index).key;
-        // Only once both models are in the game's map: `take` gives a character up for good
-        // when it is not found.
-        if key != 0 && lead.other.load(Relaxed) != key && lead.known() && lookup(key).is_some() {
+        // Only once both models are in the game's map before `tick()` starts: live character
+        // changes afterward run from `tick()`, never mid-dress or mid-state-apply.
+        if TICKS.load(Relaxed) == 0 && key != 0 && lead.other.load(Relaxed) != key && lead.known() && lookup(key).is_some() {
             let _ = lead.wearing();
         }
         lead.skin_again();
@@ -1183,7 +1333,7 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
         }
         return;
     };
-    let wearing = lead.wearing();
+    let wearing = lead.wearing_ready();
     game_view_at_dress(lead, regs.rdx);
     match lead.worn(regs.rdx) {
         Some(look) => {
@@ -1576,7 +1726,7 @@ unsafe extern "C" fn fill_left(regs: *mut Regs) {
         return;
     }
     let Some(lead) = mem::u64(ped as usize + 0x20).and_then(lead_of_record) else { return };
-    if !lead.known() || !lead.wearing() || settings::wardrobe(lead.index) != Wardrobe::Off {
+    if !lead.known() || !lead.wearing_ready() || settings::wardrobe(lead.index) != Wardrobe::Off {
         return;
     }
     let Some((body, clothes)) = GAME_VIEW.lock().ok().and_then(|v| v[lead.index].clone()) else { return };
@@ -1669,7 +1819,7 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
     // the other states are emptied and the first of them is given the worn look's remaining
     // pieces. Base and items together are then the look picked in F5, piece for piece.
     for lead in &LEADS {
-        if !lead.known() || !lead.wearing() || (settings::wardrobe(lead.index) != Wardrobe::Off && !lead.body_theirs()) {
+        if !lead.known() || !lead.wearing_ready() || (settings::wardrobe(lead.index) != Wardrobe::Off && !lead.body_theirs()) {
             continue;
         }
         let worn: Pieces = lead.wearing_pieces.lock().map(|p| p.clone()).unwrap_or_default();
@@ -1744,6 +1894,10 @@ unsafe extern "C" fn state_put_on(regs: *mut Regs) {
     let Some(lead) = mem::u64(regs.rcx as usize + 0x20).and_then(lead_of_record) else {
         return;
     };
+    if let Some(vtbl) = mem::u64(regs.rcx as usize).filter(|&v| v >= 0x1_0000) {
+        lead.live_ped.store(regs.rcx, Relaxed);
+        lead.live_vtbl.store(vtbl, Relaxed);
+    }
     game_view_pending(lead, regs.rdx as u32);
     if FROM_STATE_SAID.load(Relaxed) >= 200 {
         return;
@@ -2024,7 +2178,7 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
         }
         return;
     };
-    let wearing = lead.wearing();
+    let wearing = lead.wearing_ready();
     if !(wearing && lead.body_theirs()) {
         // Built as themselves, or in a look on their own model: nothing of theirs stays lent.
         body_give_back(Some(lead.index), false);
@@ -2089,6 +2243,12 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
             say(format_args!("{} is themselves again: a session starts: their own look's files are asked for", lead.name));
         }
         lead.loaded.store(false, Relaxed);
+        lead.asked_hdr.store(0, Relaxed);
+        lead.live_ped.store(0, Relaxed);
+        lead.live_vtbl.store(0, Relaxed);
+        if let Ok(mut retry) = lead.dress_retry.lock() {
+            *retry = None;
+        }
         // The base skin's look went with the session before: made again at the first request.
         lead.skin_made.store(false, Relaxed);
         lead.skin_stale.store(true, Relaxed);
@@ -2123,13 +2283,31 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
         return;
     }
     for lead in &LEADS {
-        // The base skin, made a moment ago and not taken in that frame: asked again, every
-        // tenth frame, until it is taken or the count runs out.
-        let left = lead.skin_retry.load(Relaxed);
-        if left > 0 {
-            lead.skin_retry.store(left - 1, Relaxed);
-            if left % 10 == 0 && lead.skin_worn.load(Relaxed) && lead.dress_player(lead.look.load(Relaxed), "the base skin, again") {
-                lead.skin_retry.store(0, Relaxed);
+        // A look just asked for is at times not taken right away: asked again every 200 ms
+        // until it is taken or the retries run out.
+        let now_time = std::time::Instant::now();
+        let retry_due = lead
+            .dress_retry
+            .lock()
+            .ok()
+            .and_then(|mut retry| match *retry {
+                Some((when, left)) if now_time >= when => {
+                    *retry = if left <= 1 {
+                        None
+                    } else {
+                        Some((now_time + std::time::Duration::from_millis(200), left - 1))
+                    };
+                    Some(())
+                }
+                _ => None,
+            })
+            .is_some();
+        if retry_due && lead.wearing() {
+            let what = if lead.skin_worn.load(Relaxed) { "the base skin, again" } else { "the other look, again" };
+            if lead.dress_player(lead.look.load(Relaxed), what) {
+                if let Ok(mut retry) = lead.dress_retry.lock() {
+                    *retry = None;
+                }
             }
         }
         let key = settings::character(lead.index).key;
@@ -2151,8 +2329,9 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
             }
         } else {
             say(format_args!("{} now plays as {who}, look {}", lead.name, now.1));
+            let freshly_taken = key != 0 && lead.other.load(Relaxed) != key;
             if lead.wearing() {
-                lead.put_on();
+                lead.put_on(freshly_taken);
             } else {
                 // The character cannot be worn: not left in the one before.
                 lead.take_off();
@@ -2599,4 +2778,29 @@ pub fn code_ready(base: usize) -> bool {
         && check(CREATE_PLAYER, &CREATE_PLAYER_PROLOGUE)
         && call(WRAPPER_DRESS_SITE, APPLY_OUTFIT)
         && call(EVERY_FRAME_SITE, EVERY_FRAME_TARGET)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ped_slot_validation_rejects_destroyed_or_reused_slots() {
+        assert!(ped_slot_valid(0xe_6248_85c0, 0x7ffc_d000_1234, Some(0x7ffc_d000_1234), true));
+        assert!(!ped_slot_valid(0, 0x7ffc_d000_1234, Some(0x7ffc_d000_1234), true));
+        assert!(!ped_slot_valid(0xe_6248_85c0, 0, Some(0), true));
+        assert!(!ped_slot_valid(0xe_6248_85c0, 0x7ffc_d000_1234, Some(0x7ffc_d000_9999), true));
+        assert!(!ped_slot_valid(0xe_6248_85c0, 0x7ffc_d000_1234, None, true));
+        assert!(!ped_slot_valid(0xe_6248_85c0, 0x7ffc_d000_1234, Some(0x7ffc_d000_1234), false));
+    }
+
+    #[test]
+    fn ask_files_dedup_still_loads_uninitialized_kind4_look() {
+        let hdr = 0xeffdfd88_31979dc0u64;
+        assert!(!look_needs_ask_files(hdr, 0xff01_0404, hdr));
+        assert!(look_needs_ask_files(hdr, 0xff03_0404, hdr));
+        assert!(look_needs_ask_files(hdr, 0xff01_0404, hdr ^ 1));
+        assert!(look_needs_ask_files(0, 0xff01_0404, 0));
+        assert!(!look_needs_ask_files(hdr, 0xff0f_0403, hdr));
+    }
 }

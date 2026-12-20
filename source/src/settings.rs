@@ -226,6 +226,10 @@ fn body_text(lead: usize) -> &'static str {
 /// Both leads start as themselves; a character is chosen in the menu.
 static CHARACTER: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+/// Live character/look preview while picking in the menu (`usize::MAX`: none).
+/// Never written to disk; `committed_*` accessors keep `.ini` untouched during preview.
+static PREVIEW_AT: [AtomicUsize; LEADS] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(usize::MAX)];
+static PREVIEW_LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// On unless the file says off: Lucia's 2 (the wardrobe's things go on, an outfit made for
 /// Lucia herself does not), Jason's 1.
 static WARDROBE: [AtomicU8; LEADS] = [AtomicU8::new(2), AtomicU8::new(1)];
@@ -245,8 +249,27 @@ static SWAPPED: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(f
 /// just changed.
 static FILE: Mutex<()> = Mutex::new(());
 
-pub fn character_index(lead: usize) -> usize {
+pub fn committed_character_index(lead: usize) -> usize {
     CHARACTER[lead].load(Relaxed).min(roster(lead).len() - 1)
+}
+
+pub fn committed_look(lead: usize) -> usize {
+    LOOK[lead].load(Relaxed)
+}
+
+pub fn is_previewing(lead: usize) -> bool {
+    PREVIEW_AT[lead].load(Relaxed) != usize::MAX
+}
+
+pub fn preview_index(lead: usize) -> Option<usize> {
+    let p = PREVIEW_AT[lead].load(Relaxed);
+    (p != usize::MAX).then(|| p.min(roster(lead).len() - 1))
+}
+
+pub fn character_index(lead: usize) -> usize {
+    let p = PREVIEW_AT[lead].load(Relaxed);
+    let raw = if p == usize::MAX { CHARACTER[lead].load(Relaxed) } else { p };
+    raw.min(roster(lead).len() - 1)
 }
 
 pub fn character(lead: usize) -> &'static Character {
@@ -254,7 +277,24 @@ pub fn character(lead: usize) -> &'static Character {
 }
 
 pub fn look(lead: usize) -> usize {
-    LOOK[lead].load(Relaxed)
+    if PREVIEW_AT[lead].load(Relaxed) != usize::MAX {
+        PREVIEW_LOOK[lead].load(Relaxed)
+    } else {
+        LOOK[lead].load(Relaxed)
+    }
+}
+
+/// Temporarily previews a character while picking without persisting to disk or recents.
+pub fn set_preview(lead: usize, index: usize) {
+    let idx = index.min(roster(lead).len() - 1);
+    let look_n = if idx == committed_character_index(lead) { committed_look(lead) } else { 0 };
+    PREVIEW_LOOK[lead].store(look_n, Relaxed);
+    PREVIEW_AT[lead].store(idx, Relaxed);
+}
+
+pub fn clear_preview(lead: usize) {
+    PREVIEW_AT[lead].store(usize::MAX, Relaxed);
+    PREVIEW_LOOK[lead].store(0, Relaxed);
 }
 
 /// Whether the game's own composed outfits (its wardrobe, barber, shops, a save's) go on a
@@ -307,11 +347,11 @@ fn text_now() -> String {
     format!(
         "{head}mod = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_body = {}\r\njason_body = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\n",
         if restore() { "off" } else { "on" },
-        character(0).id,
-        look(0),
+        roster(0)[committed_character_index(0)].id,
+        committed_look(0),
         if wardrobe(0) == Wardrobe::Off { "off" } else { "on" },
-        character(1).id,
-        look(1),
+        roster(1)[committed_character_index(1)].id,
+        committed_look(1),
         if wardrobe(1) == Wardrobe::Off { "off" } else { "on" },
         if swap_places() { "on" } else { "off" },
         if swapped(0) { "yes" } else { "no" },
@@ -331,11 +371,11 @@ fn summary() -> String {
     format!(
         "settings: mod {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}",
         if restore() { "OFF" } else { "ON" },
-        character(0).name,
-        look(0),
+        roster(0)[committed_character_index(0)].name,
+        committed_look(0),
         wardrobe(0),
-        character(1).name,
-        look(1),
+        roster(1)[committed_character_index(1)].name,
+        committed_look(1),
         wardrobe(1),
         if swap_places() { "ON" } else { "OFF" }
     )
@@ -432,7 +472,7 @@ pub fn reload() -> Option<String> {
     // A file of an earlier version, or one written by hand, with a character for Lucia: she has
     // played as someone else. Kept in the file from here on.
     for lead in 0..LEADS {
-        if character(lead).key != 0 && !SWAPPED[lead].swap(true, Relaxed) {
+        if roster(lead)[committed_character_index(lead)].key != 0 && !SWAPPED[lead].swap(true, Relaxed) {
             save();
         }
     }
@@ -449,19 +489,29 @@ pub fn reload() -> Option<String> {
 /// the wardrobe on in the menu gives the clothes back to the game. The last of the two wins.
 pub fn set_look(lead: usize, n: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    PREVIEW_AT[lead].store(usize::MAX, Relaxed);
+    PREVIEW_LOOK[lead].store(0, Relaxed);
     LOOK[lead].store(n.min(63), Relaxed);
     WARDROBE[lead].store(0, Relaxed);
     save();
 }
 
-/// Another character for a lead: their looks are numbered anew, so the look goes back to 0.
+/// Another character for a lead: their looks are numbered anew, so the look goes back to 0
+/// (unless the same character is chosen again).
 pub fn set_character(lead: usize, index: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
-    CHARACTER[lead].store(index.min(roster(lead).len() - 1), Relaxed);
-    LOOK[lead].store(0, Relaxed);
-    if character(lead).key != 0 {
+    PREVIEW_AT[lead].store(usize::MAX, Relaxed);
+    PREVIEW_LOOK[lead].store(0, Relaxed);
+    let idx = index.min(roster(lead).len() - 1);
+    let same = CHARACTER[lead].load(Relaxed) == idx;
+    CHARACTER[lead].store(idx, Relaxed);
+    if !same {
+        LOOK[lead].store(0, Relaxed);
+    }
+    let chosen = &roster(lead)[idx];
+    if chosen.key != 0 {
         SWAPPED[lead].store(true, Relaxed);
-        let id = character(lead).id;
+        let id = chosen.id;
         if let Ok(mut r) = RECENT.lock() {
             r[lead].retain(|x| *x != id);
             r[lead].insert(0, id);
@@ -509,5 +559,76 @@ fn save() {
     let tmp = path.with_extension("ini.new");
     if std::fs::write(&tmp, text_now()).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn same_character_keeps_look_and_different_resets_look() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let andrea_idx = roster(0).iter().position(|c| c.id == "andrea").unwrap();
+        let vicki_idx = roster(0).iter().position(|c| c.id == "vicki").unwrap();
+
+        CHARACTER[0].store(0, Relaxed);
+        LOOK[0].store(0, Relaxed);
+        PREVIEW_AT[0].store(usize::MAX, Relaxed);
+        PREVIEW_LOOK[0].store(0, Relaxed);
+        SWAPPED[0].store(false, Relaxed);
+        drop(_held);
+
+        set_character(0, andrea_idx);
+        set_look(0, 3);
+        assert_eq!(character_index(0), andrea_idx);
+        assert_eq!(look(0), 3);
+
+        // Re-selecting the same character keeps the current outfit index.
+        set_character(0, andrea_idx);
+        assert_eq!(character_index(0), andrea_idx);
+        assert_eq!(look(0), 3);
+
+        // Switching to a different character resets look back to 0.
+        set_character(0, vicki_idx);
+        assert_eq!(character_index(0), vicki_idx);
+        assert_eq!(look(0), 0);
+    }
+
+    #[test]
+    fn preview_does_not_leak_to_committed_state_and_clear_restores() {
+        let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let andrea_idx = roster(0).iter().position(|c| c.id == "andrea").unwrap();
+        let andy_idx = roster(0).iter().position(|c| c.id == "andy").unwrap();
+
+        CHARACTER[0].store(0, Relaxed);
+        LOOK[0].store(0, Relaxed);
+        PREVIEW_AT[0].store(usize::MAX, Relaxed);
+        PREVIEW_LOOK[0].store(0, Relaxed);
+        SWAPPED[0].store(false, Relaxed);
+        drop(_held);
+
+        set_character(0, andrea_idx);
+        set_look(0, 2);
+
+        set_preview(0, andy_idx);
+        assert!(is_previewing(0));
+        assert_eq!(preview_index(0), Some(andy_idx));
+        assert_eq!(character_index(0), andy_idx);
+        assert_eq!(look(0), 0);
+        assert_eq!(committed_character_index(0), andrea_idx);
+        assert_eq!(committed_look(0), 2);
+        assert!(text_now().contains("lucia = andrea"));
+        assert!(text_now().contains("lucia_look = 2"));
+
+        clear_preview(0);
+        assert!(!is_previewing(0));
+        assert_eq!(preview_index(0), None);
+        assert_eq!(character_index(0), andrea_idx);
+        assert_eq!(look(0), 2);
     }
 }
