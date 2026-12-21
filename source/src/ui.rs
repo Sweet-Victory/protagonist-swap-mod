@@ -53,6 +53,10 @@ static OVERLAY: AtomicUsize = AtomicUsize::new(0);
 /// been typed into its search; what the mouse wheel has turned since it was last read.
 static PICK: AtomicUsize = AtomicUsize::new(0);
 static PICK_AT: AtomicUsize = AtomicUsize::new(0);
+/// The morph screen: 0 closed, 1 for Lucia, 2 for Jason; its selected row and region.
+static MORPH: AtomicUsize = AtomicUsize::new(0);
+static MORPH_AT: AtomicUsize = AtomicUsize::new(0);
+static MORPH_REGION: AtomicUsize = AtomicUsize::new(0);
 static QUERY: Mutex<String> = Mutex::new(String::new());
 static WHEEL: AtomicI32 = AtomicI32::new(0);
 /// Whether the menu was last driven with the pad: the key hints then name the pad's buttons.
@@ -72,6 +76,11 @@ static CAPTURE: AtomicBool = AtomicBool::new(false);
 
 pub fn capturing() -> bool {
     OPEN.load(Relaxed) && CAPTURE.load(Relaxed)
+}
+
+/// Whether the morph screen is open: every key is the menu's then too.
+pub fn morphing() -> bool {
+    OPEN.load(Relaxed) && MORPH.load(Relaxed) != 0
 }
 
 // The colours: one neutral ramp for the surfaces and the three kinds of text, the mod's pink
@@ -104,8 +113,12 @@ const FOOT_H: i32 = 93;
 const PICK_ROWS: usize = 10;
 const PICK_TOP: i32 = HEAD_H + 12 + 36 + 4;
 const PICK_HEIGHT: i32 = PICK_TOP + PICK_ROWS as i32 * ROW_H + 4 + 44;
-/// The tallest the window gets (both cards open).
-const MOST_HEIGHT: i32 = 720;
+/// The morph screen: a region row, up to four morphs in that region, and a reset row.
+const MORPH_TOP: i32 = HEAD_H + 12;
+const MORPH_ROWS: usize = 6;
+const MORPH_HEIGHT: i32 = MORPH_TOP + MORPH_ROWS as i32 * ROW_H + 4 + FOOT_H;
+/// The tallest the window gets (both cards open, with the morph, moves and menu-key rows).
+const MOST_HEIGHT: i32 = 736;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
@@ -122,6 +135,7 @@ enum Item {
     Outfit(usize),
     Wardrobe(usize),
     Body(usize),
+    Morphs(usize),
     Moves(usize),
     Places,
     Mod,
@@ -133,10 +147,11 @@ enum Item {
 fn under(lead: usize) -> Vec<Item> {
     let key = settings::character(lead).key;
     if key == 0 {
-        // Alpha 2.1: a lead as themselves can still fight like the other lead.
-        return vec![Item::Moves(lead)];
+        // Even as themselves, Lucia and Jason can have their own body shaped and their moves
+        // chosen.
+        return vec![Item::Morphs(lead), Item::Moves(lead)];
     }
-    let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead)];
+    let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead), Item::Morphs(lead)];
     if settings::BODY_SWITCH && !settings::LEAD_KEYS.contains(&key) {
         list.push(Item::Body(lead));
     }
@@ -181,7 +196,13 @@ fn layout() -> (Vec<(Item, RECT)>, Vec<RECT>, i32) {
 
 /// The window's height now: the main screen's, or the picker's.
 fn height() -> i32 {
-    if picking() { PICK_HEIGHT } else { layout().2.min(MOST_HEIGHT) }
+    if picking() {
+        PICK_HEIGHT
+    } else if morphing() {
+        MORPH_HEIGHT
+    } else {
+        layout().2.min(MOST_HEIGHT)
+    }
 }
 
 fn lead_name(lead: usize) -> &'static str {
@@ -234,6 +255,10 @@ fn item_text(item: Item) -> (&'static str, String) {
             ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
         }
         Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
+        Item::Morphs(lead) => {
+            let n = settings::morph_count(lead);
+            ("Morphs", if n == 0 { "Normal".into() } else { format!("{n} set") })
+        }
         Item::Body(lead) => ("Body", if settings::body_theirs(lead) { "Theirs".into() } else { format!("{}'s own", lead_name(lead)) }),
         Item::Moves(lead) => (
             "Moves",
@@ -263,6 +288,10 @@ fn item_help(item: Item) -> String {
             } else {
                 format!("Clothes from the game's wardrobe and shops go on {}", short_name(lead))
             }
+        }
+        Item::Morphs(lead) => {
+            let who = if settings::character(lead).key == 0 { lead_name(lead).to_string() } else { short_name(lead) };
+            format!("{who}'s body shape: thighs, calves, waist, glutes and more")
         }
         Item::Body(lead) => {
             if settings::body_theirs(lead) {
@@ -327,6 +356,7 @@ fn change(item: Item, step: i32) {
             settings::set_wardrobe(lead, w);
             crate::log(&format!("menu: {}'s wardrobe {}", lead_name(lead), if w == Wardrobe::Off { "OFF" } else { "ON" }));
         }
+        Item::Morphs(_) => {}
         Item::Body(lead) => {
             settings::set_body(lead, !settings::body_theirs(lead));
             crate::log(&format!("menu: {}'s body: {}", lead_name(lead), if settings::body_theirs(lead) { "the character's (experimental)" } else { "their own" }));
@@ -431,6 +461,42 @@ fn open_picker(lead: usize) {
     PICK.store(lead + 1, Relaxed);
 }
 
+/// A row of the morph screen.
+#[derive(Clone, Copy, PartialEq)]
+enum MorphRow {
+    Region,
+    Morph(usize),
+    Reset,
+}
+
+/// The rows of one region: the region itself, its morphs, then reset-all.
+fn morph_rows(region: usize) -> Vec<MorphRow> {
+    let region = region.min(crate::morphs::GROUPS.len() - 1);
+    let (_, first, count) = crate::morphs::GROUPS[region];
+    let mut rows = vec![MorphRow::Region];
+    rows.extend((first..first + count).map(MorphRow::Morph));
+    rows.push(MorphRow::Reset);
+    rows
+}
+
+/// Opens the morph screen for a lead, on the region of its first set morph if there is one.
+fn open_morphs(lead: usize) {
+    let values = settings::morphs(lead);
+    let region = values
+        .iter()
+        .enumerate()
+        .find(|(_, value)| value.abs() >= 0.005)
+        .map_or(0, |(i, _)| crate::morphs::region_of(i));
+    MORPH_REGION.store(region, Relaxed);
+    MORPH_AT.store(0, Relaxed);
+    MORPH.store(lead + 1, Relaxed);
+}
+
+/// A morph value as the screen shows it.
+fn morph_text(value: f32) -> String {
+    if value.abs() < 0.005 { "0.00".into() } else { format!("{value:.2}") }
+}
+
 /// Where text sits in the width given to it.
 #[derive(Clone, Copy, PartialEq)]
 enum At {
@@ -501,6 +567,22 @@ impl Draw {
             TextOutW(self.dc, x, r.top + (r.bottom - r.top - cy) / 2, w.as_ptr(), w.len() as i32);
         }
         cx
+    }
+
+    /// Wraps a help line onto at most two lines for the width given.
+    fn wrap(&self, help: &str, width: i32, font: *mut core::ffi::c_void) -> (String, String) {
+        let (mut first, mut second) = (String::new(), String::new());
+        for word in help.split(' ') {
+            let line = if second.is_empty() && first.is_empty() { word.to_string() } else { format!("{first} {word}") };
+            if second.is_empty() && self.size(&line, font).0 <= width {
+                first = line;
+            } else if second.is_empty() {
+                second = word.to_string();
+            } else {
+                second = format!("{second} {word}");
+            }
+        }
+        (first, second)
     }
 
     /// The place chosen: a raised surface with a lighter top edge, and the accent's tick.
@@ -599,6 +681,7 @@ unsafe fn paint(hwnd: HWND) {
     let head = RECT { left: EDGE, top: 0, right: WIDTH - EDGE, bottom: HEAD_H };
 
     let pick = PICK.load(Relaxed);
+    let morph = MORPH.load(Relaxed);
     if pick != 0 {
         let lead = pick - 1;
         let (roster, typed) = (settings::roster(lead), query());
@@ -671,6 +754,66 @@ unsafe fn paint(hwnd: HWND) {
             x = d.hint(x, y, &["\u{2191}", "\u{2193}"], "Move");
             d.hint(x, y, &["Enter"], "Choose");
         }
+    } else if morph != 0 {
+        let lead = morph - 1;
+        let region = MORPH_REGION.load(Relaxed).min(crate::morphs::GROUPS.len() - 1);
+        let rows = morph_rows(region);
+        let at = MORPH_AT.load(Relaxed).min(rows.len() - 1);
+        let heading = if settings::character(lead).key == 0 {
+            format!("{}'s morphs", lead_name(lead))
+        } else {
+            format!("{}'s morphs: {}", lead_name(lead), short_name(lead))
+        };
+        d.text(head, At::Left, &heading, TEXT, title);
+        d.hint_right(WIDTH - EDGE, 14, &[if pad { "B" } else { "Backspace" }], "Back");
+        let values = settings::morphs(lead);
+        let mut y = MORPH_TOP;
+        for (n, row) in rows.iter().enumerate() {
+            let r = RECT { left: 12, top: y, right: WIDTH - 20, bottom: y + ROW_H };
+            let here = n == at;
+            match row {
+                MorphRow::Region => d.row(r, "Region", crate::morphs::GROUPS[region].0, here),
+                MorphRow::Morph(i) => {
+                    d.row(r, crate::morphs::MORPHS[*i].name, &morph_text(values[*i]), here)
+                }
+                MorphRow::Reset => d.row(r, "Reset all morphs", "", here),
+            }
+            y += ROW_H;
+        }
+        let help_text = if pad {
+            "Left/Right changes by 0.05; X/Y changes region; B goes back"
+        } else {
+            "Left/Right changes by 0.05; Enter resets; Page Up/Down changes region; Backspace goes back"
+        };
+        let (first, second) = d.wrap(help_text, WIDTH - 2 * EDGE, d.note);
+        let help = MORPH_TOP + MORPH_ROWS as i32 * ROW_H + 4;
+        d.text(
+            RECT { left: EDGE, top: help, right: WIDTH - EDGE, bottom: help + 20 },
+            At::Left,
+            &first,
+            SECOND,
+            d.note,
+        );
+        if !second.is_empty() {
+            d.text(
+                RECT { left: EDGE, top: help + 17, right: WIDTH - EDGE, bottom: help + 37 },
+                At::Left,
+                &second,
+                SECOND,
+                d.note,
+            );
+        }
+        let y = MORPH_HEIGHT - 36;
+        let mut x = EDGE;
+        if pad {
+            x = d.hint(x, y, &["D-pad"], "Move");
+            x = d.hint(x, y, &["\u{2190}", "\u{2192}"], "Change");
+            d.hint(x, y, &["A"], "Reset");
+        } else {
+            x = d.hint(x, y, &["\u{2191}", "\u{2193}"], "Move");
+            x = d.hint(x, y, &["\u{2190}", "\u{2192}"], "Change");
+            d.hint(x, y, &["Enter"], "Reset");
+        }
     } else {
         let (places, cards, _) = layout();
         d.text(head, At::Left, "Protagonist Swap", TEXT, title);
@@ -709,18 +852,7 @@ unsafe fn paint(hwnd: HWND) {
         }
         let top = places.last().map_or(HEAD_H, |p| p.1.bottom) + 4 + 8;
         // The narrower menu (400 wide, 2026-12-18) wraps a long help line onto a second line.
-        let help = item_help(places[at].0);
-        let (mut first, mut second) = (String::new(), String::new());
-        for word in help.split(' ') {
-            let line = if second.is_empty() && first.is_empty() { word.to_string() } else { format!("{first} {word}") };
-            if second.is_empty() && d.size(&line, d.note).0 <= WIDTH - 2 * EDGE {
-                first = line;
-            } else if second.is_empty() {
-                second = word.to_string();
-            } else {
-                second = format!("{second} {word}");
-            }
-        }
+        let (first, second) = d.wrap(&item_help(places[at].0), WIDTH - 2 * EDGE, d.note);
         d.text(RECT { left: EDGE, top, right: WIDTH - EDGE, bottom: top + 20 }, At::Left, &first, SECOND, d.note);
         let wrapped = if second.is_empty() { 0 } else { 17 };
         if wrapped > 0 {
@@ -736,6 +868,12 @@ unsafe fn paint(hwnd: HWND) {
             Item::Plays(_) => {
                 x = d.hint(x, y, &["\u{2190}", "\u{2192}"], "Main cast");
                 d.hint(x, y, &["Enter"], "All characters");
+            }
+            Item::Morphs(_) if pad => {
+                d.hint(x, y, &["A"], "Edit");
+            }
+            Item::Morphs(_) => {
+                d.hint(x, y, &["Enter"], "Edit");
             }
             _ => {
                 d.hint(x, y, &["\u{2190}", "\u{2192}"], "Change");
@@ -917,10 +1055,11 @@ pub fn run() {
         }
         f6_before = f6;
         let pad_toggle = front && pad & XINPUT_GAMEPAD_RIGHT_SHOULDER != 0 && pad_new & XINPUT_GAMEPAD_DPAD_RIGHT != 0;
-        // A menu key the picker also uses (a letter, a digit, Space, Backspace, Page Up/Down) is
-        // the picker's while it is open: it types into the search, it does not close the menu.
-        let key_is_pickers = picking() && more.contains(&settings::menu_key());
-        let toggle = (pressed[0] && !key_is_pickers) || pad_toggle;
+        // A menu key the picker or morph screen also uses is theirs while that screen is open:
+        // it does not close the menu.
+        let key_used_here = (picking() && more.contains(&settings::menu_key()))
+            || (morphing() && matches!(settings::menu_key(), VK_BACK | VK_PRIOR | VK_NEXT));
+        let toggle = (pressed[0] && !key_used_here) || pad_toggle;
         let mut dirty = false;
         // The hints name the keys of what was used last.
         let by_pad = front && pad_new != 0;
@@ -967,6 +1106,7 @@ pub fn run() {
             let open = !OPEN.load(Relaxed);
             OPEN.store(open, Relaxed);
             PICK.store(0, Relaxed);
+            MORPH.store(0, Relaxed);
             dirty = true;
         } else if picking() {
             // The picker: letters and digits go into the search, the arrows and the wheel move
@@ -1044,6 +1184,91 @@ pub fn run() {
                 PICK.store(0, Relaxed);
                 dirty = true;
             }
+        } else if morphing() {
+            let lead = MORPH.load(Relaxed) - 1;
+            let regions = crate::morphs::GROUPS.len();
+            let region = MORPH_REGION.load(Relaxed).min(regions - 1);
+            let rows = morph_rows(region);
+            let last = rows.len().saturating_sub(1);
+            let at = MORPH_AT.load(Relaxed).min(last);
+            let mut to = at as i64;
+            if pressed[1] || pad_on(XINPUT_GAMEPAD_DPAD_UP) || again[0] {
+                to -= 1;
+            }
+            if pressed[2] || pad_on(XINPUT_GAMEPAD_DPAD_DOWN) || again[1] {
+                to += 1;
+            }
+            let to = to.clamp(0, last as i64) as usize;
+            if to != at {
+                MORPH_AT.store(to, Relaxed);
+                dirty = true;
+            }
+            let row = rows[to];
+            let mut next_region: Option<usize> = None;
+            if pressed[3] || pad_on(XINPUT_GAMEPAD_DPAD_LEFT) {
+                match row {
+                    MorphRow::Region => next_region = Some((region + regions - 1) % regions),
+                    MorphRow::Morph(i) => {
+                        settings::add_morph(lead, i, -0.05);
+                        crate::log(&format!(
+                            "menu: {}'s {} = {}",
+                            lead_name(lead),
+                            crate::morphs::MORPHS[i].name,
+                            morph_text(settings::morphs(lead)[i])
+                        ));
+                        dirty = true;
+                    }
+                    MorphRow::Reset => {}
+                }
+            }
+            if pressed[4] || pad_on(XINPUT_GAMEPAD_DPAD_RIGHT) {
+                match row {
+                    MorphRow::Region => next_region = Some((region + 1) % regions),
+                    MorphRow::Morph(i) => {
+                        settings::add_morph(lead, i, 0.05);
+                        crate::log(&format!(
+                            "menu: {}'s {} = {}",
+                            lead_name(lead),
+                            crate::morphs::MORPHS[i].name,
+                            morph_text(settings::morphs(lead)[i])
+                        ));
+                        dirty = true;
+                    }
+                    MorphRow::Reset => {}
+                }
+            }
+            if more_pressed[2] || pad_on(XINPUT_GAMEPAD_X) {
+                next_region = Some((region + regions - 1) % regions);
+            }
+            if more_pressed[3] || pad_on(XINPUT_GAMEPAD_Y) {
+                next_region = Some((region + 1) % regions);
+            }
+            if let Some(next) = next_region {
+                MORPH_REGION.store(next, Relaxed);
+                MORPH_AT.store(0, Relaxed);
+                dirty = true;
+            }
+            if pressed[5] || pad_on(XINPUT_GAMEPAD_A) {
+                match row {
+                    MorphRow::Region => {
+                        MORPH_REGION.store((region + 1) % regions, Relaxed);
+                        MORPH_AT.store(0, Relaxed);
+                    }
+                    MorphRow::Morph(i) => {
+                        settings::reset_morph(lead, i);
+                        crate::log(&format!("menu: {}'s {} reset", lead_name(lead), crate::morphs::MORPHS[i].name));
+                    }
+                    MorphRow::Reset => {
+                        settings::reset_morphs(lead);
+                        crate::log(&format!("menu: {}'s morphs reset", lead_name(lead)));
+                    }
+                }
+                dirty = true;
+            }
+            if more_pressed[1] || pad_on(XINPUT_GAMEPAD_B) {
+                MORPH.store(0, Relaxed);
+                dirty = true;
+            }
         } else if OPEN.load(Relaxed) {
             let list = items();
             let row = ROW.load(Relaxed).min(list.len() - 1);
@@ -1068,6 +1293,7 @@ pub fn run() {
                 // On "plays as": the picker. On anything else: the same as Right.
                 match item {
                     Item::Plays(lead) => open_picker(lead),
+                    Item::Morphs(lead) => open_morphs(lead),
                     _ => change(item, 1),
                 }
                 dirty = true;
