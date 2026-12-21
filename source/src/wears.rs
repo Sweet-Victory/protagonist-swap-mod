@@ -91,6 +91,9 @@ static WEARS_SAID: AtomicU64 = AtomicU64::new(0);
 static WEARS_LAST: Mutex<Option<((u64, [u8; 12], u8, u32), std::time::Instant)>> = Mutex::new(None);
 static WEARS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 const WEARS_RUN: std::time::Duration = std::time::Duration::from_millis(1000);
+/// Brief initial settle window right after a session builds the swapped lead so streamed
+/// body/face assets load before customized saved looks replace them.
+const SESSION_SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
 /// The game insisting on an outfit of its own (`Lead::insists`): for each lead, the outfits
 /// (by filed hash) replaced lately, each with when it was last asked for and how many times in
 /// a row.
@@ -151,8 +154,13 @@ pub struct Lead {
     /// Cleared when a session starts: the look's files are then asked for again.
     loaded: AtomicBool,
     /// The pieces of the look the lead wears now (the other character's body and clothes), for
-    /// the guard against outfits with no body. Empty: not known.
+    /// exact look checks and `Wardrobe::Off`. Empty: not known.
     wearing_pieces: Mutex<Pieces>,
+    /// Pieces shared across the character's distinct looks (body/head without outfit clothes),
+    /// so wardrobe outfits paired with barber/makeup/tattoo customizations keep the character's body.
+    core_pieces: Mutex<Pieces>,
+    /// When `files_this_session` last started streaming the worn look on a session load.
+    settled_from: Mutex<Option<std::time::Instant>>,
     /// The base skin (see [`BASE_SKIN_OFF`]): the composer's state the look lives in (0: none
     /// yet), the 16 bytes of ours that hold the character's last look (its files are the base
     /// skin's), whether the base skin is what the lead wears now, whether it has been made in
@@ -189,6 +197,8 @@ impl Lead {
             busy: AtomicBool::new(false),
             loaded: AtomicBool::new(true),
             wearing_pieces: Mutex::new(Vec::new()),
+            core_pieces: Mutex::new(Vec::new()),
+            settled_from: Mutex::new(None),
             skin_state: AtomicUsize::new(0),
             skin_files: AtomicUsize::new(0),
             skin_worn: AtomicBool::new(false),
@@ -348,9 +358,12 @@ impl Lead {
         };
         let filed = mem::u32(other.record + RECORD_WARDROBE).unwrap_or(0);
         // The character's looks: numbers from 0 for as long as the look is filed under the
-        // character's own hash and is not the first one again.
+        // character's own hash and is not the first one again. Collect each distinct look's
+        // pieces so we can separate permanent body/head pieces from outfit clothes.
         let mut count = 0;
         let mut first = 0u32;
+        let mut seen_ids: Vec<(u32, u32)> = Vec::new();
+        let mut look_sets: Vec<Pieces> = Vec::new();
         while filed != 0 && count < MOST_LOOKS {
             let (look, under) = look_of(other.number, count);
             let id = u32::from_le_bytes([look[0], look[1], look[2], look[3]]);
@@ -360,7 +373,18 @@ impl Lead {
             if count == 0 {
                 first = id;
             }
+            if !seen_ids.contains(&(id, under)) {
+                seen_ids.push((id, under));
+                if let Some(p) = look_pieces(look.as_ptr() as u64).filter(|p| !p.is_empty()) {
+                    look_sets.push(p);
+                }
+            }
             count += 1;
+        }
+        let core = derive_core(&look_sets);
+        let core_len = core.len();
+        if let Ok(mut core_slot) = self.core_pieces.lock() {
+            *core_slot = core;
         }
         if count == 0 {
             self.looks.store(0, Relaxed);
@@ -403,13 +427,14 @@ impl Lead {
         self.status.store(READY, Relaxed);
         self.other.store(key, Relaxed);
         say(format_args!(
-            "{} wears: peds of {}'s model {} (record {:#x}) are dressed as {who} in {:02x?} (model {}, look {index} of {count}); its files were asked for",
+            "{} wears: peds of {}'s model {} (record {:#x}) are dressed as {who} in {:02x?} (model {}, look {index} of {count}; {core_len} core pieces across {} distinct looks); its files were asked for",
             self.name,
             self.name,
             self.number.load(Relaxed),
             self.record.load(Relaxed),
             &new[..12],
-            other.number
+            other.number,
+            look_sets.len()
         ));
         true
     }
@@ -609,6 +634,9 @@ impl Lead {
         if self.loaded.swap(true, Relaxed) || look == 0 {
             return;
         }
+        if let Ok(mut at) = self.settled_from.lock() {
+            *at = Some(std::time::Instant::now());
+        }
         let files = if look as usize == self.look.load(Relaxed) { self.files_look() } else { look as usize };
         ask_files(self.number.load(Relaxed) as u32, files);
         say(format_args!("{} wears: a new session: the look's files were asked for again", self.name));
@@ -781,13 +809,13 @@ impl Lead {
                 // (seen 2026-12-05: 20 to 23 pieces, drawn as floating clothes). It is not let
                 // through; the worn look is put on in its place.
                 let (held, of) = pieces.as_ref().map_or((0, 0), |p| self.of_worn(p));
-                // Two thirds since alpha 1.1 (0.6.2 had three quarters, 0.5.1 a half). Every
-                // outfit seen without a body held 60% of the worn look's pieces or fewer (21 of
-                // Vicki's 35, 15 of Raul's 26), every whole one 77% or more (27 of 35, with the
-                // save's clothes in place of some of hers): two thirds leaves room both ways.
-                // With the files asked for early (`ready_early`) the game should no longer
-                // hand such an outfit over at a load at all; this stays for what is left.
-                let bodiless = pieces.is_some() && of > 0 && !hers && held * 3 < of * 2;
+                let (core_held, core_of) = pieces.as_ref().map_or((0, 0), |p| self.of_core(p));
+                let (check_held, check_of) = if core_of > 0 { (core_held, core_of) } else { (held, of) };
+                // During the brief initial session settle, keep the worn look if the save's outfit
+                // replaced too much of it before streamed textures finished loading.
+                let settling = self.settling() && of > 0 && held * 3 < of * 2;
+                let no_body = check_of > 0 && check_held * 3 < check_of * 2;
+                let bodiless = pieces.is_some() && !hers && (no_body || settling);
                 let through = match mode {
                     Wardrobe::On => !bodiless,
                     _ => !hers && !bodiless,
@@ -800,10 +828,17 @@ impl Lead {
                     if let Ok(mut said) = GUARDED.lock() {
                         if !said.contains(&(id, filed)) && said.len() < 4096 {
                             said.push((id, filed));
-                            say(format_args!(
-                                "{} wears: the game's outfit id {id:#010x} filed {filed:#010x} holds no body ({held} of the worn look's {of} pieces): the worn look is put on in its place",
-                                self.name
-                            ));
+                            if no_body {
+                                say(format_args!(
+                                    "{} wears: the game's outfit id {id:#010x} filed {filed:#010x} holds no body ({check_held} of {check_of} core pieces, {held} of {of} in worn look): the worn look is put on in its place",
+                                    self.name
+                                ));
+                            } else {
+                                say(format_args!(
+                                    "{} wears: the game's outfit id {id:#010x} filed {filed:#010x} arrived while initial look was settling ({held} of {of} in worn look, {check_held} of {check_of} core): keeping worn look briefly",
+                                    self.name
+                                ));
+                            }
                         }
                     }
                 }
@@ -946,6 +981,22 @@ impl Lead {
             Ok(worn) => (worn.iter().filter(|p| pieces.contains(p)).count(), worn.len()),
             Err(_) => (0, 0),
         }
+    }
+
+    /// How many of the character's permanent core body/head pieces are in `pieces`.
+    fn of_core(&self, pieces: &[(u32, u32)]) -> (usize, usize) {
+        match self.core_pieces.lock() {
+            Ok(core) => (core.iter().filter(|p| pieces.contains(p)).count(), core.len()),
+            Err(_) => (0, 0),
+        }
+    }
+
+    fn settling(&self) -> bool {
+        self.settled_from
+            .lock()
+            .ok()
+            .and_then(|s| *s)
+            .is_some_and(|at| at.elapsed() < SESSION_SETTLE)
     }
 
     /// Reads the pieces of the look the lead now wears, for the guard, and writes them down.
@@ -2089,6 +2140,9 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
             say(format_args!("{} is themselves again: a session starts: their own look's files are asked for", lead.name));
         }
         lead.loaded.store(false, Relaxed);
+        if let Ok(mut at) = lead.settled_from.lock() {
+            *at = None;
+        }
         // The base skin's look went with the session before: made again at the first request.
         lead.skin_made.store(false, Relaxed);
         lead.skin_stale.store(true, Relaxed);
@@ -2583,6 +2637,44 @@ pub fn install(base: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Derives permanent core pieces (body/head without clothes) across a character's distinct looks.
+fn derive_core(look_sets: &[Pieces]) -> Pieces {
+    if look_sets.len() < 2 {
+        return look_sets.first().cloned().unwrap_or_default();
+    }
+    let first = &look_sets[0];
+    let n = look_sets.len();
+    let strict: Pieces = first
+        .iter()
+        .filter(|p| look_sets[1..].iter().all(|s| s.contains(p)))
+        .copied()
+        .collect();
+    if strict.len() * 3 >= first.len() {
+        return strict;
+    }
+    let majority: Pieces = first
+        .iter()
+        .filter(|p| look_sets.iter().filter(|s| s.contains(p)).count() * 3 >= n * 2)
+        .copied()
+        .collect();
+    if majority.len() * 3 >= first.len() {
+        majority
+    } else {
+        first.clone()
+    }
+}
+
+/// Core hook `(rva, len)` ranges that must allow memory protection changes before hooking.
+pub fn core_hooks() -> [(usize, usize); 5] {
+    [
+        (APPLY_OUTFIT, APPLY_OUTFIT_PROLOGUE.len()),
+        (BUILD_PED, BUILD_PED_PROLOGUE.len()),
+        (WRAPPER_DRESS_SITE, 5),
+        (CREATE_PLAYER, CREATE_PLAYER_PROLOGUE.len()),
+        (EVERY_FRAME_SITE, 5),
+    ]
+}
+
 /// Whether the bytes at every hook's place are as this game build has them (the runtime may
 /// still be setting the code up right after the image appears).
 pub fn code_ready(base: usize) -> bool {
@@ -2599,4 +2691,56 @@ pub fn code_ready(base: usize) -> bool {
         && check(CREATE_PLAYER, &CREATE_PLAYER_PROLOGUE)
         && call(WRAPPER_DRESS_SITE, APPLY_OUTFIT)
         && call(EVERY_FRAME_SITE, EVERY_FRAME_TARGET)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::derive_core;
+
+    #[test]
+    fn derive_core_strips_clothes_and_keeps_body() {
+        let body: Vec<(u32, u32)> = (1..=20).map(|i| (i, 0x44e2_1c90)).collect();
+        let look0: Vec<(u32, u32)> = body.iter().copied().chain((100..113).map(|i| (i, 0x44e2_1c90))).collect();
+        let look1: Vec<(u32, u32)> = body.iter().copied().chain((200..213).map(|i| (i, 0x44e2_1c90))).collect();
+        let look2: Vec<(u32, u32)> = body.iter().copied().chain((300..313).map(|i| (i, 0x44e2_1c90))).collect();
+
+        let core = derive_core(&[look0, look1, look2]);
+        assert_eq!(core.len(), 20);
+        // Customized outfit replaces 3 barber/makeup pieces, swaps all clothes, and adds 26 tattoos.
+        let customized: Vec<(u32, u32)> = body[..17]
+            .iter()
+            .copied()
+            .chain((400..441).map(|i| (i, 0x44e2_1c90)))
+            .collect();
+        let held = core.iter().filter(|p| customized.contains(p)).count();
+        assert_eq!(held, 17);
+        assert!(held * 3 >= core.len() * 2);
+
+        // Wrong character or floating clothes stays well below 2/3 of core.
+        let wrong_body: Vec<(u32, u32)> = body[..8]
+            .iter()
+            .copied()
+            .chain((500..530).map(|i| (i, 0x44e2_1c90)))
+            .collect();
+        let held_wrong = core.iter().filter(|p| wrong_body.contains(p)).count();
+        assert!(held_wrong * 3 < core.len() * 2);
+    }
+
+    #[test]
+    fn derive_core_handles_outlier_look_with_majority_fallback() {
+        let body: Vec<(u32, u32)> = (1..=20).map(|i| (i, 0x44e2_1c90)).collect();
+        let normal_a: Vec<(u32, u32)> = body.iter().copied().chain((100..110).map(|i| (i, 1))).collect();
+        let normal_b: Vec<(u32, u32)> = body.iter().copied().chain((200..210).map(|i| (i, 1))).collect();
+        let hazmat_outlier: Vec<(u32, u32)> = body[..3].iter().copied().chain((300..320).map(|i| (i, 1))).collect();
+
+        let core = derive_core(&[normal_a, normal_b, hazmat_outlier]);
+        assert_eq!(core.len(), 20);
+    }
+
+    #[test]
+    fn derive_core_single_look_returns_that_look() {
+        let single: Vec<(u32, u32)> = (1..=15).map(|i| (i, 0x44e2_1c90)).collect();
+        assert_eq!(derive_core(&[single.clone()]), single);
+        assert!(derive_core(&[]).is_empty());
+    }
 }

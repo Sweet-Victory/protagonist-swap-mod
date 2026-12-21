@@ -38,7 +38,8 @@ use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetProcAddress, LoadLibraryW,
 };
 use windows_sys::Win32::System::Memory::{
-    MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY,
+    PAGE_GUARD, PAGE_NOACCESS, VirtualProtect, VirtualQuery,
 };
 use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemDirectoryW};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
@@ -224,9 +225,10 @@ unsafe fn find_game() -> Option<usize> {
             && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
             && size >= 0x1000
             && is_game_header(process, base)
-            // A copy of the file (Darner keeps one) has the same header: only the mapped image
-            // has this build's code at the hooks' places.
+            // A copy of the file (Darner/VODKA may keep one) has the same header: only the mapped
+            // code image has this build's instructions and allows VirtualProtect on the hook sites.
             && wears::code_ready(base)
+            && wears::core_hooks().iter().all(|&(rva, len)| can_protect(base + rva, len))
         {
             return Some(base);
         }
@@ -237,6 +239,17 @@ unsafe fn find_game() -> Option<usize> {
         addr = next;
     }
     None
+}
+
+unsafe fn can_protect(addr: usize, len: usize) -> bool {
+    let mut old = 0u32;
+    if VirtualProtect(addr as *const c_void, len, PAGE_EXECUTE_READWRITE, &mut old) == 0
+        && VirtualProtect(addr as *const c_void, len, PAGE_EXECUTE_WRITECOPY, &mut old) == 0
+    {
+        return false;
+    }
+    VirtualProtect(addr as *const c_void, len, old, &mut old);
+    true
 }
 
 unsafe fn is_game_header(process: *mut c_void, base: usize) -> bool {
