@@ -19,7 +19,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
-    PAGE_EXECUTE_READWRITE, PAGE_READWRITE, VirtualAlloc, VirtualProtect, VirtualQuery,
+    PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE, VirtualAlloc, VirtualProtect,
+    VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread,
@@ -282,7 +283,11 @@ unsafe fn write_code(p: &Patch) -> Result<(), &'static str> {
     }
     let mut old = 0;
     // SAFETY: the game's code range of this patch.
-    if unsafe { VirtualProtect(p.at as _, p.new.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
+    let writable = unsafe {
+        VirtualProtect(p.at as _, p.new.len(), PAGE_EXECUTE_READWRITE, &mut old) != 0
+            || VirtualProtect(p.at as _, p.new.len(), PAGE_EXECUTE_WRITECOPY, &mut old) != 0
+    };
+    if !writable {
         return Err("VirtualProtect failed");
     }
     // SAFETY: writable now; every other thread is suspended and none is inside these bytes.
