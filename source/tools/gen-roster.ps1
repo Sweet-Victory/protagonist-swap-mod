@@ -1,7 +1,8 @@
-# Writes src\roster.rs: the story characters the mod offers, from the `peds` list of Menyoo DX12's
+# Writes src\roster.rs: the characters the mod offers, from the `peds` list of Menyoo DX12's
 # names.json (joeplenty/menyoo-dx12, MIT licence): every model named cs_*, with its 64-bit model
-# key, an id (the model's name without cs_) and the name shown in the menu. Nothing of the game
-# is read; the list holds names and keys only.
+# key, an id (the model's name without cs_) and the name shown in the menu, plus Samantha from
+# the game's own story files. Nothing else of the game is read; the list holds names and keys
+# only.
 #
 #   powershell -File tools\gen-roster.ps1 -Names <path to names.json>
 param([Parameter(Mandatory)][string]$Names)
@@ -68,16 +69,23 @@ $rows = foreach ($p in $json.peds.PSObject.Properties) {
     if (-not $name) { $name = $id }
     [pscustomobject]@{ Id = $id; Name = $name; Key = [Convert]::ToUInt64($p.Name.Substring(2), 16); Kind = $kind; Bare = $bare }
 }
+# A character not in that names.json: Samantha, from the story mission ban_safe (cutscene cast
+# bsafe_talentf1). The model key is from the game's own files.
+$extra = @(
+    [pscustomobject]@{ Id = 'samantha'; Name = 'Samantha'; Key = [Convert]::ToUInt64('5bd7e1b0a2cee580', 16); Kind = 'f'; Bare = 'samantha' }
+)
+$rows = @($rows) + $extra
 $rows = $rows | Sort-Object @{ Expression = { $_.Name.ToLowerInvariant() } }, Id
 if (($rows.Id | Sort-Object -Unique).Count -ne @($rows).Count) { throw 'two characters with the same id' }
 $unknown = @($women + $men | Where-Object { $rows.Bare -notcontains $_ }); if ($unknown) { throw "named as a woman or a man but not in the list: $($unknown -join ', ')" }
 $both = @($women | Where-Object { $men -contains $_ }); if ($both) { throw "named as both: $($both -join ', ')" }
 
 $sb = New-Object Text.StringBuilder
-[void]$sb.Append("//! The story characters the mod offers: id (as the settings file names it), name (as the menu`n")
+[void]$sb.Append("//! The characters the mod offers: id (as the settings file names it), name (as the menu`n")
 [void]$sb.Append("//! shows it) and 64-bit model key. Written by tools\gen-roster.ps1 from the ``peds`` list of`n")
-[void]$sb.Append("//! Menyoo DX12 3.1.0's names.json (joeplenty/menyoo-dx12, MIT licence): its models named cs_*.`n")
-[void]$sb.Append("//! Sorted by name. Not every one of them can be worn: the menu says so when one cannot.`n")
+[void]$sb.Append("//! Menyoo DX12 3.1.0's names.json (joeplenty/menyoo-dx12, MIT licence): its models named cs_*,`n")
+[void]$sb.Append("//! plus Samantha from the game's story files. Sorted by name. Not every one of them can be worn:`n")
+[void]$sb.Append("//! the menu says so when one cannot.`n")
 [void]$sb.Append("//! The last field: b'f' a woman, b'm' a man, b'?' not told by the name (the lists are in the`n")
 [void]$sb.Append("//! script; they were made from the names alone).`n`n")
 [void]$sb.Append("#[rustfmt::skip]`npub const ALL: &[(&str, &str, u64, u8)] = &[`n")

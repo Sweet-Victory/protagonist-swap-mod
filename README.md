@@ -16,7 +16,7 @@ It is **one file you drop in**. It works with the **official Darner**, with **CN
 
 ## Who you can play as
 
-**Everyone.** All 312 of the game's story characters are in the list, for Lucia and for Jason alike. Lucia and Jason are set separately, and either can stay as themselves.
+**Everyone.** All 313 of the game's story characters are in the list, for Lucia and for Jason alike. Lucia and Jason are set separately, and either can stay as themselves.
 
 The list is in groups:
 
@@ -36,7 +36,7 @@ The list is in groups:
 - **Others**: characters whose name does not say which they are.
 - **Experimental**: men for Lucia, women for Jason. The character goes on the protagonist's own skeleton, so some look wrong; men on Lucia have stretched hands. Lucia as Jason and Jason as Lucia are experimental the same way.
 
-Each character comes with their own outfits, from 9 for Mandy to 45 for Cal and Raul. Most of the 312 have not been tried yet; tell us who works and who doesn't.
+Each character comes with their own outfits, from 9 for Mandy to 45 for Cal and Raul. Most of the 313 have not been tried yet; tell us who works and who doesn't.
 
 ## Screenshots
 
@@ -151,7 +151,7 @@ A save made as another character keeps that character's clothes as the protagoni
 
 ## Known issues
 
-- **Most of the 312 characters have not been tried.** The main cast are the tested ones. Some of the others may look odd, and a character the game gives no outfits can't be worn.
+- **Most of the 313 characters have not been tried.** The main cast are the tested ones. Some of the others may look odd, and a character the game gives no outfits can't be worn.
 - **Experimental characters** (men on Lucia, women on Jason) can look wrong on the protagonist's skeleton (men on Lucia have stretched hands); their own body avoids that. The groups are sorted by the characters' names, so a few may be in the wrong group or under "Others".
 - **After changing character, the wardrobe needs one save and load** before it applies outfits to the new character (step 3 above). Without it, the wardrobe shows the outfit but does not put it on, and body armour does not show on the character.
 - **Jason's side is newer and less tested than Lucia's.**
@@ -182,7 +182,7 @@ A save made as another character keeps that character's clothes as the protagoni
 
 ## New in alpha 2.0
 
-- **Every story character:** the list goes from 9 characters to all 312, for Lucia and for Jason alike. (Asked for by several people: Mia, Kat, Mattia and the rest are all in.)
+- **Every story character:** the list goes from 9 characters to all 312, for Lucia and for Jason alike. (Asked for by several people: Mia, Kat, Mattia and the rest are all in.) **Samantha** (from the mission Safe Word) was added afterwards, making 313.
 - **A new F5 menu:** a card each for Lucia and Jason, a help line for the row you are on, and key hints for the keyboard or the controller, whichever you used last.
 - **A character list with search:** type to find someone, or scroll through everyone with the arrows, Page Up / Page Down or the mouse wheel. The ones you picked last are at the top.
 - **Lucia as Jason, Jason as Lucia.**

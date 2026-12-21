@@ -1,7 +1,8 @@
-//! The story characters the mod offers: id (as the settings file names it), name (as the menu
+//! The characters the mod offers: id (as the settings file names it), name (as the menu
 //! shows it) and 64-bit model key. Written by tools\gen-roster.ps1 from the `peds` list of
-//! Menyoo DX12 3.1.0's names.json (joeplenty/menyoo-dx12, MIT licence): its models named cs_*.
-//! Sorted by name. Not every one of them can be worn: the menu says so when one cannot.
+//! Menyoo DX12 3.1.0's names.json (joeplenty/menyoo-dx12, MIT licence): its models named cs_*,
+//! plus Samantha from the game's story files. Sorted by name. Not every one of them can be worn:
+//! the menu says so when one cannot.
 //! The last field: b'f' a woman, b'm' a man, b'?' not told by the name (the lists are in the
 //! script; they were made from the names alone).
 
@@ -266,6 +267,7 @@ pub const ALL: &[(&str, &str, u64, u8)] = &[
     ("runthagauntlet", "RunThaGauntlet", 0x584e_aea2_d799_d824, b'?'),
     ("sam_billysgang", "Sam (Billy's Gang)", 0x5d04_0bc4_a4cf_ce56, b'?'),
     ("sam_the_bookie", "Sam the Bookie", 0x6b95_99b1_bfd2_5c45, b'?'),
+    ("samantha", "Samantha", 0x5bd7_e1b0_a2ce_e580, b'f'),
     ("sandy", "Sandy", 0x3746_f6d0_a9f1_51e2, b'?'),
     ("diego_lamora", "Santiago", 0x1210_d94b_bfef_7b56, b'm'),
     ("santiago_lamora", "Santiago #2", 0x4263_2003_5851_f59a, b'm'),
