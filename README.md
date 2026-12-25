@@ -131,8 +131,6 @@ A save made as another character keeps that character's clothes as the protagoni
 
 ## Known issues
 
-- **Story outfits made for Lucia** (for example in the intro of a new game, or some missions) are replaced by the swapped character's own look. For those scenes, switch to Lucia.
-- **Some scripted fights** (the fight club with Kordell, "Headliners") can leave a swapped Lucia unable to melee. Switch to Lucia before the mission for now; we're looking into it.
 - **Clothes the swapped character wears from the start are not "owned"**, so saving an outfit made of them at the wardrobe says "Not all clothes are owned".
 - **Larp More Better has had less play than VODKA, and Hustler the least.**
 - **The saved-outfit list at the wardrobe** is shared between characters; what each one wears is kept per character.
