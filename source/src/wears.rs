@@ -74,6 +74,17 @@ const MOST_LOOKS: usize = 128;
 const VICKI_KEY: u64 = 0x6307_3d1e_e4a0_783a;
 const BASE_SKIN_OFF: [u32; 4] = [0x5981_b546, 0x5445_1fcd, 0x11a1_bdcf, 0xb987_1841];
 
+/// Donor model key to exact (wardrobe kit, variant) pairs. See docs/npc-tattoo-evidence.md.
+pub fn original_tattoo_pieces(key: u64) -> &'static [(u32, u32)] {
+    match key {
+        VICKI_KEY => &[(0x9349_b1d7, 0x44e2_1c90), (0x56c8_472f, 0x44e2_1c90)],
+        0xe9de_1709_57de_53d4 => &[(0x3023_b721, 0x44e2_1c90)], // Doug
+        0x9e28_4887_cdd9_4a13 => &[(0x0335_443c, 0x44e2_1c90)], // Marcel
+        0x802a_4242_f589_99e5 => &[(0x598b_2a1e, 0x44e2_1c90)], // Raymond
+        _ => &[],
+    }
+}
+
 const LUCIA_KEY: u64 = 0x6b13_b6b4_3f95_9856;
 const JASON_KEY: u64 = 0xfbf1_dae4_1545_b75d;
 
@@ -164,8 +175,10 @@ pub struct Lead {
     skin_made: AtomicBool,
     skin_stale: AtomicBool,
     skin_retry: AtomicUsize,
-    /// What the every-frame hook last acted on: the character's key, the look, whether off.
-    seen: Mutex<Option<(u64, usize, bool)>>,
+    /// Composed appearance with the donor's selected decoration pieces removed.
+    filtered_look: Mutex<FilteredLook>,
+    /// The last character, outfit, mod-off flag and tattoo filter applied by the game thread.
+    seen: Mutex<Option<(u64, usize, bool, bool)>>,
 }
 
 impl Lead {
@@ -195,6 +208,13 @@ impl Lead {
             skin_made: AtomicBool::new(false),
             skin_stale: AtomicBool::new(false),
             skin_retry: AtomicUsize::new(0),
+            filtered_look: Mutex::new(FilteredLook {
+                state: 0,
+                session: 0,
+                donor: 0,
+                source: None,
+                look: Sixteen([0; 16]),
+            }),
             seen: Mutex::new(None),
         }
     }
@@ -423,6 +443,8 @@ impl Lead {
             say(format_args!("  the player is not {} now: it shows when the game next dresses them", self.name));
             return true;
         }
+        // Resolve the outfit record and its token for the same appearance passed to dress.
+        let look = self.without_original_tattoos(look as u64) as usize;
         // SAFETY: two of the game's routines with the arguments its own code gives them.
         let (record_of, dress): (OutfitRecordOf, Dress) = unsafe { (std::mem::transmute(at(OUTFIT_RECORD_OF)), std::mem::transmute(at(DRESS))) };
         // SAFETY: as above, on the game's own thread.
@@ -778,22 +800,13 @@ impl Lead {
                 let pieces = look_pieces(appearance);
                 // Lucia's own body in it: put together from nothing for Lucia herself.
                 let hers = self.index == 0 && pieces.as_ref().is_some_and(|p| lucias_body(p));
-                // The guard: an outfit of the game's that holds neither Lucia's own body nor
-                // at least half of the pieces of the look the lead wears has no body to show
-                // (seen 2026-12-05: 20 to 23 pieces, drawn as floating clothes). It is not let
-                // through; the worn look is put on in its place.
                 let (held, of) = pieces.as_ref().map_or((0, 0), |p| self.of_worn(p));
-                // Two thirds since alpha 1.1 (0.6.2 had three quarters, 0.5.1 a half). Every
-                // outfit seen without a body held 60% of the worn look's pieces or fewer (21 of
-                // Vicki's 35, 15 of Raul's 26), every whole one 77% or more (27 of 35, with the
-                // save's clothes in place of some of hers): two thirds leaves room both ways.
-                // With the files asked for early (`ready_early`) the game should no longer
-                // hand such an outfit over at a load at all; this stays for what is left.
-                let bodiless = pieces.is_some() && of > 0 && !hers && held * 3 < of * 2;
-                let through = match mode {
-                    Wardrobe::On => !bodiless,
-                    _ => !hers && !bodiless,
-                };
+                // Use the overlap guard for outfits without matched body kits. The game
+                // sometimes restores a partial appearance before the body's files are ready.
+                let low_overlap = pieces.is_some() && of > 0 && !hers && held * 3 < of * 2;
+                let donor_body = (low_overlap || hers)
+                    && pieces.as_deref().is_some_and(|p| self.matches_donor_body(p));
+                let through = donor_body || (!low_overlap && (mode == Wardrobe::On || !hers));
                 // Alpha 2.4 test (instant wardrobe): every such decision for 120 s after a switch.
                 if just_switched(self.index) {
                     let body = if self.index == 0 { if pieces.as_ref().is_some_and(|p| lucias_body(p)) { "yes" } else { "no" } } else { "n/a (no list of Jason's body)" };
@@ -804,20 +817,22 @@ impl Lead {
                         if through { "let through" } else { "refused" }
                     ));
                 }
-                if through {
-                    return None;
-                }
-                if bodiless {
+                if low_overlap || donor_body {
                     let id = mem::u32(appearance as usize).unwrap_or(0);
                     if let Ok(mut said) = GUARDED.lock() {
                         if !said.contains(&(id, filed)) && said.len() < 4096 {
                             said.push((id, filed));
-                            say(format_args!(
-                                "{} wears: the game's outfit id {id:#010x} filed {filed:#010x} holds no body ({held} of the worn look's {of} pieces): the worn look is put on in its place",
-                                self.name
-                            ));
+                            let decision = if donor_body {
+                                "has the donor's head and body skins: kept"
+                            } else {
+                                "holds no body: the worn look is put on in its place"
+                            };
+                            say(format_args!("{} wears: the game's outfit id {id:#010x} filed {filed:#010x} {decision} ({held} of the worn look's {of} pieces)", self.name));
                         }
                     }
+                }
+                if through {
+                    return None;
                 }
             }
         }
@@ -846,9 +861,8 @@ impl Lead {
     /// character's own model, skeleton and all, where otherwise the lead keeps their own model
     /// and wears the character's look. Asked for the other kind (a man for Lucia, a woman for
     /// Jason): on the lead's own skeleton such a look has stretched hands (2026-12-07). What it
-    /// costs is not known yet; expected: the game's wardrobe does not fit (every outfit it
-    /// puts together is replaced by the look picked), and what the game does by the lead's
-    /// model may not happen. Takes effect when the ped is next built (a load). No side effects.
+    /// costs is not known yet. Clothes made for the lead's skeleton can fit this model
+    /// incorrectly. Takes effect when the ped is next built (a load). No side effects.
     fn body_theirs(&self) -> bool {
         let key = settings::character(self.index).key;
         settings::body_theirs(self.index)
@@ -863,8 +877,8 @@ impl Lead {
 
     /// "Body: theirs": the look to put on a ped of the character's model in place of
     /// `appearance`: the look picked, unless what is asked for is that look, one of the
-    /// character's own ordinary looks (the game's own ped of that character keeps its looks),
-    /// or a single piece the game adds.
+    /// character's own ordinary looks, a single piece the game adds, or a composed look
+    /// allowed by the wardrobe setting.
     fn body_worn(&self, appearance: u64) -> Option<u64> {
         let look = self.look.load(Relaxed) as u64;
         if look == 0 || appearance < 0x1_0000 {
@@ -878,16 +892,12 @@ impl Lead {
         if kind == 1 || (kind == 4 && filed as usize == self.filed.load(Relaxed)) {
             return None;
         }
-        // Test 26 (2026-12-09): a story script that re-dresses the lead over and over (the pendant
-        // loop) made the lead flicker with Body: Theirs, with the wardrobe on or off: this path
-        // replaced every outfit. Now as on the lead's own body: with the wardrobe on, the game's
-        // composed outfits go on; with it off, an outfit the game composed that already is the
-        // picked look piece for piece (what test 18's fit at the merge makes of it) is left alone.
-        // Test 29: the wardrobe setting is not followed here any more: the game's own wardrobe
-        // outfits are made of the lead's clothing, which does not fit another model (the user saw
-        // Jason on Raul's body invisible with the wardrobe on, 2026-12-09). On a character's own
-        // body the lead always wears the character's outfits; only the no-flicker rule stays.
         if kind == 3 {
+            // With the wardrobe off, the composer can still produce the exact picked look.
+            // Letting that through avoids re-dressing the same outfit repeatedly.
+            if settings::wardrobe(self.index) != Wardrobe::Off {
+                return None;
+            }
             if let Some(pieces) = look_pieces(appearance) {
                 let (held, of) = self.of_worn(&pieces);
                 if of > 0 && held == of && pieces.len() == of {
@@ -960,12 +970,82 @@ impl Lead {
         }
     }
 
+    /// A shared head and both skin kits identify the donor even when cosmetics change.
+    fn matches_donor_body(&self, pieces: &[(u32, u32)]) -> bool {
+        let donor = self.other.load(Relaxed);
+        self.wearing_pieces.lock().is_ok_and(|worn| crate::body_kits::shared_body(donor, &worn, pieces))
+    }
+
     /// Reads the pieces of the look the lead now wears, for the guard, and writes them down.
     fn note_pieces(&self, look: usize, _who: &str) {
-        let pieces = look_pieces(look as u64).unwrap_or_default();
+        self.remember_worn_pieces(look_pieces(look as u64).unwrap_or_default());
+    }
+
+    fn tattoo_pieces_to_strip(&self, key: u64) -> &'static [(u32, u32)] {
+        if settings::restore() || settings::keep_original_tattoos(self.index, key) {
+            return &[];
+        }
+        original_tattoo_pieces(key)
+    }
+
+    fn remember_worn_pieces(&self, mut pieces: Pieces) {
+        let exclude = self.tattoo_pieces_to_strip(settings::character(self.index).key);
+        if !exclude.is_empty() {
+            pieces.retain(|p| !exclude.contains(p));
+        }
         if let Ok(mut held) = self.wearing_pieces.lock() {
             *held = pieces;
         }
+    }
+
+    /// Filter the appearance the game is about to use, including outfits made by the wardrobe.
+    fn without_original_tattoos(&self, appearance: u64) -> u64 {
+        let donor = settings::character(self.index);
+        let exclude = self.tattoo_pieces_to_strip(donor.key);
+        if exclude.is_empty() || self.other.load(Relaxed) != donor.key || appearance < 0x1_0000 {
+            return appearance;
+        }
+        let mut source = [0; 12];
+        if !mem::bytes(appearance as usize, &mut source) || !matches!(source[8] & 0xf, 3 | 4) {
+            return appearance;
+        }
+        // A reentrant appearance request can use its original look without waiting on this one.
+        let Ok(mut cached) = self.filtered_look.try_lock() else {
+            return appearance;
+        };
+        let session = TATTOO_FILTER_SESSION.load(Relaxed);
+        if cached.session == session && cached.donor == donor.key && cached.source == Some(source) {
+            return cached.look.0.as_ptr() as u64;
+        }
+
+        let Some(mut pieces) = look_pieces(appearance) else {
+            return appearance;
+        };
+        let removed: Pieces = pieces.iter().filter(|p| exclude.contains(p)).copied().collect();
+        if removed.is_empty() {
+            return appearance;
+        }
+        pieces.retain(|p| !exclude.contains(p));
+        if pieces.is_empty() {
+            return appearance;
+        }
+
+        let filed = u32::from_le_bytes([source[4], source[5], source[6], source[7]]);
+        let stale = cached.session != session;
+        cached.source = None;
+        cached.session = session;
+        let Some(out) = compose_pieces(&pieces, &mut cached.state, stale, filed ^ 0x5a5a_0022 ^ self.index as u32) else {
+            say(format_args!("{} wears: {} decoration filter could not compose look {:02x?}", self.name, donor.name, source));
+            return appearance;
+        };
+        cached.look = out;
+        cached.donor = donor.key;
+        cached.source = Some(source);
+        say(format_args!(
+            "{} wears: {} decoration filter kept out {} (source {:02x?}, composed {:02x?})",
+            self.name, donor.name, shown(&removed), source, &cached.look.0[..12]
+        ));
+        cached.look.0.as_ptr() as u64
     }
 }
 /// The lead whose model record is `record`, if the game's map has that lead yet.
@@ -1132,6 +1212,56 @@ fn composer() -> Composer {
 #[repr(C, align(16))]
 struct Sixteen([u8; 16]);
 
+struct FilteredLook {
+    state: u32,
+    session: usize,
+    donor: u64,
+    source: Option<[u8; 12]>,
+    look: Sixteen,
+}
+
+static TATTOO_FILTER_SESSION: AtomicUsize = AtomicUsize::new(0);
+
+/// The look descriptor and its composer state are kept together by the caller.
+fn compose_pieces(pieces: &[(u32, u32)], state: &mut u32, stale: bool, filed: u32) -> Option<Sixteen> {
+    let c = composer();
+    let mut out = Sixteen([0; 16]);
+    let (place, blocks) = (Sixteen([0; 16]), [[0u8; 32]; 2]);
+    // SAFETY: on the game's thread, under its composer lock, using only our own state.
+    unsafe {
+        (c.lock)(c.the_lock);
+        if *state != 0 && stale {
+            (c.clear)(*state);
+            (c.release)(*state);
+            *state = 0;
+        }
+        if *state == 0 {
+            let (mut fresh, mut reused) = (0u32, 0u8);
+            (c.alloc)(&mut fresh, &mut reused, 1);
+            if fresh != 0 && fresh != u32::MAX {
+                *state = fresh;
+            }
+        }
+        if *state != 0 {
+            (c.clear)(*state);
+            for &(component, wardrobe) in pieces {
+                let pair = [component, wardrobe];
+                (c.add)(pair.as_ptr(), *state, 0, 0);
+            }
+            let entry = (c.entry_of)(*state) as usize;
+            if entry >= 0x1_0000 && mem::u32(entry + 4).is_some() {
+                if mem::u32(entry + 4) == Some(0) {
+                    ((entry + 4) as *mut u32).write_unaligned(filed);
+                }
+                (c.recompute)(entry as u64);
+                (c.make)(out.0.as_mut_ptr(), entry as u64, 1, place.0.as_ptr(), blocks[0].as_ptr(), blocks[1].as_ptr());
+            }
+        }
+        (c.unlock)(c.the_lock);
+    }
+    (out.0[..8] != [0u8; 8]).then_some(out)
+}
+
 fn wears_said(lead: &Lead, what: &str, appearance: u64, ped: u64, asker: u64) {
     let n = WEARS_SAID.fetch_add(1, Relaxed);
     if n >= 20_000 {
@@ -1186,6 +1316,10 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
                 wears_said(lead, "body: theirs: dressed in the look picked", regs.rdx, regs.rcx, regs.ret);
                 regs.rdx = look;
             }
+            // The model is shared with the story NPC, so only the active player is filtered here.
+            if regs.rcx == local_player() {
+                regs.rdx = lead.without_original_tattoos(regs.rdx);
+            }
             return;
         }
         // "Swap places": a ped of the character a lead plays as.
@@ -1205,6 +1339,9 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
         }
         None if wearing => wears_said(lead, "dressed in a look left as it is", regs.rdx, regs.rcx, regs.ret),
         None => {}
+    }
+    if wearing {
+        regs.rdx = lead.without_original_tattoos(regs.rdx);
     }
 }
 
@@ -1320,8 +1457,10 @@ unsafe extern "C" fn piece_added(regs: *mut Regs) {
     let guarded = KEPT_STATE.load(Relaxed);
     if guarded != 0 && regs.rdx as u32 == guarded as u32 && NEUTRAL[0].load(Relaxed) != 0 {
         let lead = &LEADS[((guarded >> 32) as usize).saturating_sub(1).min(LEADS.len() - 1)];
-        let held = lead.wearing_pieces.lock().map(|worn| worn.contains(&piece)).unwrap_or(true);
-        if !held {
+        if !settings::restore()
+            && settings::wardrobe(lead.index) == Wardrobe::Off
+            && lead.wearing_pieces.lock().is_ok_and(|worn| !worn.contains(&piece))
+        {
             if KEPT_OUT_SAID.fetch_add(1, Relaxed) < 60 {
                 say(format_args!(
                     "{} wears: the game adds {:08x}:{:08x} by itself to the outfit it is putting together (state {:#x}, from game+{from:#x}); the look picked in F5 does not hold it and the wardrobe is OFF: kept out",
@@ -1682,7 +1821,7 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
     // the other states are emptied and the first of them is given the worn look's remaining
     // pieces. Base and items together are then the look picked in F5, piece for piece.
     for lead in &LEADS {
-        if !lead.known() || !lead.wearing() || (settings::wardrobe(lead.index) != Wardrobe::Off && !lead.body_theirs()) {
+        if !lead.known() || !lead.wearing() || settings::wardrobe(lead.index) != Wardrobe::Off {
             continue;
         }
         let worn: Pieces = lead.wearing_pieces.lock().map(|p| p.clone()).unwrap_or_default();
@@ -2044,14 +2183,21 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
     }
     own_moves(lead, !(wearing && lead.body_theirs()) && !settings::restore());
     if wearing && lead.body_theirs() {
-        // "Body: theirs": the model's number is the character's, the look the one picked.
+        // "Body: theirs": use the character's model and keep a composed look with wardrobe on.
         let (other, look) = (lead.other_number.load(Relaxed) as u64, lead.look.load(Relaxed) as u64);
         lead.body_files();
         body_lend(lead);
-        wears_said(lead, "body: theirs (experimental): built from the character's own model, in the look picked", regs.rdx, 0, regs.ret);
+        let composed = settings::wardrobe(lead.index) != Wardrobe::Off
+            && mem::u8(regs.rdx as usize + 8).is_some_and(|kind| kind & 0xf == 3);
+        let (appearance, what) = if composed {
+            (regs.rdx, "body: theirs: built in the game's composed outfit")
+        } else {
+            (look, "body: theirs (experimental): built from the character's own model, in the look picked")
+        };
+        wears_said(lead, what, regs.rdx, 0, regs.ret);
         regs.rcx = (regs.rcx & !u64::from(NO_MODEL)) | other;
-        if look != 0 {
-            regs.rdx = look;
+        if appearance != 0 {
+            regs.rdx = lead.without_original_tattoos(appearance);
         }
         return;
     }
@@ -2059,6 +2205,9 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
         lead.files_this_session(look);
         wears_said(lead, if wearing { "built in the other look" } else { "built in their own default look" }, regs.rdx, 0, regs.ret);
         regs.rdx = look;
+    }
+    if wearing {
+        regs.rdx = lead.without_original_tattoos(regs.rdx);
     }
 }
 
@@ -2077,6 +2226,7 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
     MERGES_SAID.store(0, Relaxed);
     KEPT_OUT_SAID.store(0, Relaxed);
     KEPT_STATE.store(0, Relaxed);
+    TATTOO_FILTER_SESSION.fetch_add(1, Relaxed);
     // Test 20: what the game put on the leads went with the session before.
     if let Ok(mut view) = GAME_VIEW.lock() {
         *view = [None, None];
@@ -2110,7 +2260,7 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
 }
 
 /// Before the game's every-frame removal of peds, on its own thread: acts on a change of a
-/// lead's character or look, or of the mod on/off.
+/// lead's character, outfit, original tattoo setting, or the mod on/off.
 unsafe extern "C" fn tick(_regs: *mut Regs) {
     if TICKS.fetch_add(1, Relaxed) == 0 {
         say(format_args!("the every-frame hook runs"));
@@ -2129,7 +2279,12 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
             }
         }
         let key = settings::character(lead.index).key;
-        let now = (key, settings::look(lead.index), settings::restore() || key == 0);
+        let now = (
+            key,
+            settings::look(lead.index),
+            settings::restore() || key == 0,
+            !lead.tattoo_pieces_to_strip(key).is_empty(),
+        );
         let before = {
             let Ok(mut seen) = lead.seen.lock() else { continue };
             seen.replace(now)
@@ -2153,7 +2308,11 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
                 lead.switched(from, to, outgoing, true);
             }
         } else {
-            say(format_args!("{} now plays as {who}, look {}", lead.name, now.1));
+            if before.3 != now.3 && before.0 == now.0 && !before.2 {
+                say(format_args!("{} keeps {}'s original tattoos: {}", lead.name, who, if now.3 { "OFF" } else { "ON" }));
+            } else {
+                say(format_args!("{} now plays as {who}, look {}", lead.name, now.1));
+            }
             if from != to {
                 picture_burst(who);
             }

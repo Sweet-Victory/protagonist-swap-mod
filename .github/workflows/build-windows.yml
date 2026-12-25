@@ -1,0 +1,55 @@
+name: Build Windows DLL
+
+on:
+  push:
+    branches: [main, vicki-tattoo-toggle]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Build release DLL
+        working-directory: source
+        shell: pwsh
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --lib --target x86_64-pc-windows-msvc -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+
+      - name: Package mod
+        shell: pwsh
+        run: |
+          $dll = Resolve-Path 'source/target/x86_64-pc-windows-msvc/release/protagonist_swap.dll'
+          $bytes = [IO.File]::ReadAllBytes($dll.Path)
+          $pe = [BitConverter]::ToInt32($bytes, 60)
+          if ([BitConverter]::ToUInt32($bytes, $pe) -ne 0x4550 -or
+              [BitConverter]::ToUInt16($bytes, $pe + 4) -ne 0x8664 -or
+              ([BitConverter]::ToUInt16($bytes, $pe + 22) -band 0x2000) -eq 0) {
+            throw 'The build output is not a Windows x64 DLL.'
+          }
+          Write-Host "Verified Windows x64 DLL: $($bytes.Length) bytes"
+
+          New-Item -ItemType Directory -Force -Path 'artifact/docs' | Out-Null
+          Copy-Item $dll.Path 'artifact/protagonist-swap.dll'
+          Copy-Item -LiteralPath @('Install for Hustler.cmd', 'Install for Larp More Better.cmd', 'Install for VODKA.cmd', 'LICENSE', 'README.md') -Destination 'artifact/'
+          Copy-Item -LiteralPath 'docs/npc-tattoo-evidence.md' -Destination 'artifact/docs/'
+          "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/tree/$env:GITHUB_SHA" | Set-Content 'artifact/SOURCE.txt'
+
+      - name: Upload mod
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ProtagonistSwap-Windows-x64
+          path: artifact/
+          if-no-files-found: error

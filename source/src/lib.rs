@@ -14,6 +14,7 @@
 
 #![allow(non_snake_case, static_mut_refs, clippy::missing_safety_doc)]
 
+mod body_kits;
 mod bc7;
 #[allow(dead_code)]
 mod datapatch;
@@ -58,7 +59,7 @@ use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcess, GetCurrentProcessId};
 
 
-const VERSION: &str = "3.1";
+const VERSION: &str = "3.1 (tattoo and wardrobe fork)";
 
 /// The hosts the built-in voice starts on. The installer (install.ps1) looks for this exact text
 /// in the DLL's bytes before it installs on a host other than VODKA; it is written into the

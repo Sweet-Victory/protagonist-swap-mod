@@ -46,6 +46,8 @@ Each character comes with their own outfits, from 9 for Mandy to 45 for Cal and 
 
 ## Vicki's voice
 
+The fork's Windows Actions download is a source build. It packages the DLL and installers. The voice feature uses separate voice data when available.
+
 While Lucia plays as Vicki, Lucia's lines are spoken in **Vicki's voice**, in gameplay and in the cutscenes (211 scenes). It is built into the mod file, which is why the file is about 800 MB. Turn it on or off with **Vicki voice** in Lucia's card in F5. Lucia's grunts and breaths are not in Vicki's voice yet.
 
 The voice is for personal use only: do not extract it, share it on its own, or use it to train other voices.
@@ -94,7 +96,9 @@ Good to know:
 
 ## Their own body
 
-Set **Body** to the character's own in F5, then **save and load**, and they play on their own skeleton: their own height and proportions. The game still treats them as Lucia or Jason. With their own body, dress them from the **Outfit** row in F5; the game's wardrobe is not used.
+Set **Own body** in F5, then **save and load** to use the swapped character's skeleton. The game still treats them as Lucia or Jason. **Wardrobe On** accepts assembled outfits. Garments made for the protagonist's skeleton can display incorrectly. **Wardrobe Off** uses the outfit selected in F5.
+
+The INI accepts the fork's `lucia_body` and `jason_body` overrides. Changing **Own body** in F5 applies the global setting to both.
 
 ## Moves
 
@@ -111,8 +115,11 @@ Lucia and Jason each have a card. Up/Down choose a row, Left/Right change it, F5
 - **Lucia plays as** / **Jason plays as**: the character, or Herself / Himself. **Enter** (or A) opens the grid of everyone, with the game's own portraits for the main characters and initials for the rest.
 - **Outfit**: that character's own outfit, from 0. Vicki has one more after her last, **Base skin**.
 - **Wardrobe**: **On**, clothes from the game's wardrobe and shops go on the character; **Off**, the character stays in the outfit above.
+- **Original tattoos** appears for Vicki. **Original tattoos (test)** appears for Doug, Marcel and Raymond. Off filters the identified pieces when the outfit contains them. [Tattoo evidence](docs/npc-tattoo-evidence.md).
 - **Vicki voice** (Lucia's card, when she plays as Vicki): On or Off.
-- **Body**, **Moves**, **Swap places**, **Mod** and **Menu key**.
+- **Own body**, **Moves**, **Swap places**, **Mod** and **Menu key**.
+
+With **Wardrobe On** on the protagonist's skeleton, matching head and skin kits let 266 NPCs keep customized outfits. The outfit overlap check handles other appearances.
 
 Your choices are kept in `protagonist-swap.ini` next to the mod file.
 

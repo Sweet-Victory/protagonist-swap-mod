@@ -29,6 +29,7 @@ pub struct Character {
 
 /// The leads: 0 Lucia, 1 Jason.
 pub const LEADS: usize = 2;
+pub const VICKI_KEY: u64 = 0x6307_3d1e_e4a0_783a;
 
 /// The characters seen working for each lead (by id), in the order the menu has had them: the
 /// "main cast", first in the lead's list. Everyone else of `roster::ALL` follows, for both leads
@@ -112,6 +113,8 @@ static RECENT: Mutex<[Vec<&'static str>; LEADS]> = Mutex::new([Vec::new(), Vec::
 /// file's `characters_own_body` or the menu says so. The old `lucia_body` and `jason_body` lines
 /// are not read any more, so an update starts with it off. See `wears::build_entered`.
 static OWN_BODY: AtomicBool = AtomicBool::new(false);
+/// Per-lead settings from the fork's earlier INI. 0 follows the global default.
+static BODY: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
 /// TEST 22: whose moves (the brawling style) a lead built from a character's model gets:
 /// 0 the lead's own, 1 the other lead's, 2 the character's own. See `wears::body_lend`.
 static MOVES: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
@@ -314,11 +317,20 @@ pub fn own_body() -> bool {
     OWN_BODY.load(Relaxed)
 }
 
+pub fn has_body_overrides() -> bool {
+    BODY.iter().any(|setting| setting.load(Relaxed) != 0)
+}
+
 /// Whether the lead is to be built from the character's own model: the switch is on, and the lead
 /// plays as a character who is neither themselves nor the other lead.
 pub fn body_theirs(lead: usize) -> bool {
     let key = character(lead).key;
-    own_body() && key != 0 && !LEAD_KEYS.contains(&key)
+    let theirs = match BODY[lead].load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => own_body(),
+    };
+    theirs && key != 0 && !LEAD_KEYS.contains(&key)
 }
 /// Both leads start as themselves; a character is chosen in the menu.
 static CHARACTER: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -326,6 +338,9 @@ static LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// On unless the file says off: Lucia's 2 (the wardrobe's things go on, an outfit made for
 /// Lucia herself does not), Jason's 1.
 static WARDROBE: [AtomicU8; LEADS] = [AtomicU8::new(2), AtomicU8::new(1)];
+static VICKI_TATTOOS: [AtomicBool; LEADS] = [AtomicBool::new(true), AtomicBool::new(true)];
+/// A separate preference keeps existing Vicki settings from enabling experimental filters.
+static NPC_TATTOOS: [AtomicBool; LEADS] = [AtomicBool::new(true), AtomicBool::new(true)];
 static RESTORE: AtomicBool = AtomicBool::new(false);
 /// "Swap places" (alpha 1.3): the character a lead plays as is shown as that lead wherever the
 /// game has them, so that no scene shows the same character twice (off unless the file or the
@@ -406,6 +421,18 @@ pub fn wardrobe(lead: usize) -> Wardrobe {
     }
 }
 
+fn tattoo_setting(lead: usize, key: u64) -> &'static AtomicBool {
+    if key == VICKI_KEY { &VICKI_TATTOOS[lead] } else { &NPC_TATTOOS[lead] }
+}
+
+pub fn keep_original_tattoos(lead: usize, key: u64) -> bool {
+    tattoo_setting(lead, key).load(Relaxed)
+}
+
+fn tattoo_text(setting: &AtomicBool) -> &'static str {
+    if setting.load(Relaxed) { "on" } else { "off" }
+}
+
 /// The mod off: nobody is dressed in another look, and Lucia gets her own look back.
 pub fn restore() -> bool {
     RESTORE.load(Relaxed)
@@ -429,12 +456,15 @@ const HEAD: &str = "\
 ; lucia: lucia (herself), or a character's id as the F5 picker lists them (vicki, mandy, baelux, roxy, raul, mia, kat, ...).   lucia_look: that character's outfit, from 0.
 ; wardrobe: off (always the look above) or on (the game's wardrobe, barber and shops on Lucia).
 ; jason_wardrobe: off or on, the same for Jason.
+; lucia_vicki_tattoos, jason_vicki_tattoos: keep Vicki's original tattoos (on by default).
+; lucia_npc_tattoos, jason_npc_tattoos: keep tattoos of supported experimental NPCs (on by default).
 ; jason: jason (himself), or a character's id (cal, boobie, drequan, raul, brian, vicki, mattia, ...).   jason_look: that character's outfit, from 0.
 ; swap_places: on, the character a lead plays as is shown as that lead (no doubles in scenes); off, as the game has them.
 ; lucia_moves, jason_moves: whose fighting moves the lead gets: own (the lead's), other (the other lead's) or theirs (the character's own); shows after a load.
 ; menu_key: the key that opens and closes the menu (also set in the menu itself): F1 to F12, A to Z, 0 to 9, Numpad0 to Numpad9, Insert, Delete, Home, End, PageUp, PageDown, Pause, ScrollLock, Tab, or a Windows virtual-key code like 0x2D. F5 by default.
 ; game_dir: the folder of your game (the one with game_scarlett_master.exe), only needed if the menu shows no pictures of the characters; read when the menu is first opened.
-; characters_own_body: off, or on (VERY EXPERIMENTAL: Lucia and Jason are built from the character's own model; the wardrobe and swap places are not used, and scenes with the partner may break; shows after a load).
+; characters_own_body: off, or on (VERY EXPERIMENTAL: Lucia and Jason are built from the character's own model; swap places is disabled and scenes with the partner may break; shows after a load).
+; lucia_body, jason_body: default (global setting), own (protagonist skeleton), or theirs (NPC skeleton). Changing Own body in F5 resets both overrides.
 ; lucia_recent, jason_recent: the characters last picked, kept by the mod for the picker.
 ; lucia_was_swapped, jason_was_swapped: kept by the mod (yes once that lead has played as someone else: only then is their own look given back).
 ; instant_wardrobe: on (default), store, reset or off: what the mod does right after a switch in the menu so the wardrobe, shops and body armour work without a save and load (a word it does not know counts as off).
@@ -449,7 +479,7 @@ pub fn file() -> Option<PathBuf> {
 fn text_now() -> String {
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nvicki_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\ncharacters_own_body = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\n",
+        "{head}mod = {}\r\nvicki_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nlucia_vicki_tattoos = {}\r\njason_vicki_tattoos = {}\r\nlucia_npc_tattoos = {}\r\njason_npc_tattoos = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\ncharacters_own_body = {}\r\nlucia_body = {}\r\njason_body = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\n",
         if restore() { "off" } else { "on" },
         if voice() { "on" } else { "off" },
         character(0).id,
@@ -458,6 +488,10 @@ fn text_now() -> String {
         character(1).id,
         look(1),
         if wardrobe(1) == Wardrobe::Off { "off" } else { "on" },
+        tattoo_text(&VICKI_TATTOOS[0]),
+        tattoo_text(&VICKI_TATTOOS[1]),
+        tattoo_text(&NPC_TATTOOS[0]),
+        tattoo_text(&NPC_TATTOOS[1]),
         if swap_places() { "on" } else { "off" },
         if swapped(0) { "yes" } else { "no" },
         if swapped(1) { "yes" } else { "no" },
@@ -465,6 +499,8 @@ fn text_now() -> String {
         moves_text(1),
         menu_key_name(),
         if own_body() { "on" } else { "off" },
+        body_text(0),
+        body_text(1),
         game_dir(),
         lend_extra_text(),
         recent_text(0),
@@ -477,7 +513,7 @@ fn text_now() -> String {
 
 fn summary() -> String {
     format!(
-        "settings: mod {}, vicki voice {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}, own body {}, instant wardrobe {}, wardrobe profiles {}, profile dress {}",
+        "settings: mod {}, vicki voice {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}, own body {}, instant wardrobe {}, wardrobe profiles {}, profile dress {}, Vicki tattoos Lucia {} / Jason {}, experimental NPC tattoos Lucia {} / Jason {}",
         if restore() { "OFF" } else { "ON" },
         if voice() { "ON" } else { "OFF" },
         character(0).name,
@@ -490,7 +526,11 @@ fn summary() -> String {
         if own_body() { "ON" } else { "OFF" },
         instant_text(),
         profiles_text(),
-        profile_dress_text()
+        profile_dress_text(),
+        tattoo_text(&VICKI_TATTOOS[0]),
+        tattoo_text(&VICKI_TATTOOS[1]),
+        tattoo_text(&NPC_TATTOOS[0]),
+        tattoo_text(&NPC_TATTOOS[1]),
     )
 }
 
@@ -549,8 +589,19 @@ pub fn reload() -> Option<String> {
     (after != before).then_some(after)
 }
 
+fn body_text(lead: usize) -> &'static str {
+    match BODY[lead].load(Relaxed) {
+        1 => "own",
+        2 => "theirs",
+        _ => "default",
+    }
+}
+
 /// The file's keys into the settings (keys it does not know are left alone).
 fn apply(text: &str) {
+    let mut body = [0; LEADS];
+    let mut vicki_tattoos = [true; LEADS];
+    let mut npc_tattoos = [true; LEADS];
     for line in text.lines() {
         // A path is taken as it is written: a folder's name may hold a semicolon.
         if let Some((_, v)) = line.split_once('=').filter(|l| l.0.trim().eq_ignore_ascii_case("game_dir")) {
@@ -577,8 +628,23 @@ fn apply(text: &str) {
                 Relaxed,
             ),
             "jason_wardrobe" => WARDROBE[1].store(if matches!(v.as_str(), "off" | "0") { 0 } else { 1 }, Relaxed),
+            "lucia_vicki_tattoos" | "jason_vicki_tattoos" => {
+                let lead = usize::from(k == "jason_vicki_tattoos");
+                vicki_tattoos[lead] = !matches!(v.as_str(), "off" | "0");
+            }
+            "lucia_npc_tattoos" | "jason_npc_tattoos" => {
+                let lead = usize::from(k == "jason_npc_tattoos");
+                npc_tattoos[lead] = !matches!(v.as_str(), "off" | "0");
+            }
             "swap_places" => PLACES.store(matches!(v.as_str(), "on" | "1"), Relaxed),
             "characters_own_body" => OWN_BODY.store(matches!(v.as_str(), "on" | "1"), Relaxed),
+            "lucia_body" | "jason_body" => {
+                body[usize::from(k == "jason_body")] = match v.as_str() {
+                    "own" => 1,
+                    "theirs" => 2,
+                    _ => 0,
+                };
+            }
             "lend_extra" => {
                 let list: Vec<usize> = v.split(',').filter_map(|x| usize::from_str_radix(x.trim().trim_start_matches("0x").trim_start_matches('+'), 16).ok()).collect();
                 if let Ok(mut e) = LEND_EXTRA.lock() {
@@ -654,6 +720,14 @@ fn apply(text: &str) {
             _ => {}
         }
     }
+    for (setting, value) in BODY.iter().zip(body) {
+        setting.store(value, Relaxed);
+    }
+    for (settings, values) in [(&VICKI_TATTOOS, vicki_tattoos), (&NPC_TATTOOS, npc_tattoos)] {
+        for (setting, keep) in settings.iter().zip(values) {
+            setting.store(keep, Relaxed);
+        }
+    }
 }
 
 /// The menu's changes: applied at once and written to the file, so the next start keeps them.
@@ -700,9 +774,18 @@ pub fn set_wardrobe(lead: usize, w: Wardrobe) {
     save();
 }
 
+pub fn toggle_original_tattoos(lead: usize, key: u64) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    tattoo_setting(lead, key).fetch_xor(true, Relaxed);
+    save();
+}
+
 pub fn set_own_body(on: bool) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     OWN_BODY.store(on, Relaxed);
+    for setting in &BODY {
+        setting.store(0, Relaxed);
+    }
     save();
 }
 
@@ -784,6 +867,37 @@ mod tests {
         assert_eq!((menu_key_name().as_str(), swap_places()), ("F9", true));
         PLACES.store(false, Relaxed);
         MENU_KEY.store(0x74, Relaxed);
+    }
+
+    #[test]
+    fn reads_fork_body_and_tattoo_preferences() {
+        let characters = [character_index(0), character_index(1)];
+        let default_body = own_body();
+        let body = BODY.each_ref().map(|setting| setting.load(Relaxed));
+        let vicki = VICKI_TATTOOS.each_ref().map(|setting| setting.load(Relaxed));
+        let npc = NPC_TATTOOS.each_ref().map(|setting| setting.load(Relaxed));
+
+        apply("lucia=vicki\njason=raul\ncharacters_own_body=off\nlucia_body=theirs\njason_body=own\nlucia_vicki_tattoos=off\njason_npc_tattoos=off");
+        assert!(body_theirs(0));
+        assert!(!body_theirs(1));
+        assert!(!keep_original_tattoos(0, VICKI_KEY));
+        assert!(!keep_original_tattoos(1, character(1).key));
+        let saved = text_now();
+        for line in ["lucia_body = theirs", "jason_body = own", "lucia_vicki_tattoos = off", "jason_npc_tattoos = off"] {
+            assert!(saved.lines().any(|s| s == line));
+        }
+        apply("characters_own_body=on");
+        assert!(body_theirs(0) && body_theirs(1));
+        apply(&saved);
+        assert!(body_theirs(0) && !body_theirs(1));
+
+        OWN_BODY.store(default_body, Relaxed);
+        for i in 0..LEADS {
+            CHARACTER[i].store(characters[i], Relaxed);
+            BODY[i].store(body[i], Relaxed);
+            VICKI_TATTOOS[i].store(vicki[i], Relaxed);
+            NPC_TATTOOS[i].store(npc[i], Relaxed);
+        }
     }
 
     #[test]

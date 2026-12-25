@@ -112,8 +112,8 @@ const FOOT_H: i32 = 84;
 const PICK_TOP: i32 = HEAD_H + 12 + 36 + 4;
 /// The grid, then the panel of who is chosen (8 px, 64 px), then the keys.
 const PICK_HEIGHT: i32 = PICK_TOP + grid::VIEW_H + 72 + 48;
-/// The tallest the window may get. With both cards open it is 660, the picker 592.
-const MOST_HEIGHT: i32 = 720;
+/// The tallest the window may get, including both tattoo rows.
+const MOST_HEIGHT: i32 = 768;
 
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     r as u32 | (g as u32) << 8 | (b as u32) << 16
@@ -129,6 +129,7 @@ enum Item {
     Plays(usize),
     Outfit(usize),
     Wardrobe(usize),
+    OriginalTattoos(usize),
     Moves(usize),
     Places,
     Mod,
@@ -147,6 +148,9 @@ fn under(lead: usize) -> Vec<Item> {
         return vec![Item::Moves(lead)];
     }
     let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead), Item::Moves(lead)];
+    if !crate::wears::original_tattoo_pieces(key).is_empty() {
+        list.push(Item::OriginalTattoos(lead));
+    }
     // PRIVATE build: the voice toggle lives in Lucia's card, and only while she plays as Vicki.
     if lead == 0 && settings::character(0).id == "vicki" {
         list.push(Item::Voice);
@@ -273,8 +277,12 @@ fn item_text(item: Item) -> (&'static str, String) {
             let look = if n == 0 { settings::look(lead) } else { settings::look(lead).min(n - 1) };
             ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
         }
-        Item::Wardrobe(lead) if settings::body_theirs(lead) => ("Wardrobe", "Not used".into()),
         Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
+        Item::OriginalTattoos(lead) => {
+            let key = settings::character(lead).key;
+            let label = if key == settings::VICKI_KEY { "Original tattoos" } else { "Original tattoos (test)" };
+            (label, on_off(settings::keep_original_tattoos(lead, key)))
+        }
         Item::Moves(lead) => (
             "Moves",
             match settings::moves(lead) {
@@ -287,6 +295,7 @@ fn item_text(item: Item) -> (&'static str, String) {
         Item::Mod => ("Mod", on_off(!settings::restore())),
         Item::Voice => ("Vicki voice", on_off(settings::voice())),
         Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
+        Item::OwnBody if settings::has_body_overrides() => ("Own body", "Per lead".into()),
         Item::OwnBody => ("Own body", on_off(settings::own_body())),
     }
 }
@@ -300,12 +309,17 @@ fn item_help(item: Item) -> String {
             n => format!("One of {}'s own {n} outfits", short_name(lead)),
         },
         Item::Wardrobe(lead) => {
-            if settings::body_theirs(lead) {
-                "Not used while Own body is on (last row)".into()
-            } else if settings::wardrobe(lead) == Wardrobe::Off {
+            if settings::wardrobe(lead) == Wardrobe::Off {
                 format!("{} stays in the outfit above", short_name(lead))
             } else {
                 format!("Clothes from the game's wardrobe and shops go on {}", short_name(lead))
+            }
+        }
+        Item::OriginalTattoos(lead) => {
+            if settings::character(lead).key == settings::VICKI_KEY {
+                "Show Vicki's original tattoos. Changing this reapplies the selected outfit.".into()
+            } else {
+                "Test toggle. Off removes the identified tattoo piece if the outfit uses it.".into()
             }
         }
         Item::Moves(lead) => match settings::moves(lead) {
@@ -320,7 +334,7 @@ fn item_help(item: Item) -> String {
                 "The game's own one stays as they are".into()
             }
         }
-        Item::OwnBody => "Characters use their own skeleton: no wardrobe, partner scenes may break; after a load".into(),
+        Item::OwnBody => "Characters use their own skeleton after a load. Some outfits and partner scenes may break.".into(),
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
         Item::Voice => voice_help(settings::voice(), settings::restore(), settings::character(0).id).into(),
         Item::MenuKey => {
@@ -371,8 +385,6 @@ fn change(item: Item, step: i32) {
             settings::set_look(lead, look);
             crate::log(&format!("menu: {}'s look {look}", lead_name(lead)));
         }
-        // It does nothing on a character's own body: the setting stays as it was.
-        Item::Wardrobe(lead) if settings::body_theirs(lead) => {}
         Item::Wardrobe(lead) => {
             // Lucia's ON is what was AUTO: the wardrobe's things go on, an outfit the game makes
             // for Lucia herself does not.
@@ -380,6 +392,12 @@ fn change(item: Item, step: i32) {
             let w = if settings::wardrobe(lead) == Wardrobe::Off { on } else { Wardrobe::Off };
             settings::set_wardrobe(lead, w);
             crate::log(&format!("menu: {}'s wardrobe {}", lead_name(lead), if w == Wardrobe::Off { "OFF" } else { "ON" }));
+        }
+        Item::OriginalTattoos(lead) => {
+            let key = settings::character(lead).key;
+            if !crate::wears::original_tattoo_pieces(key).is_empty() {
+                settings::toggle_original_tattoos(lead, key);
+            }
         }
         Item::Moves(lead) => {
             settings::set_moves(lead, (i32::from(settings::moves(lead)) + step).rem_euclid(3) as u8);
