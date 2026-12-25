@@ -127,6 +127,42 @@ pub(crate) fn separate_dll() -> Option<&'static str> {
     })
 }
 
+/// Whether a file name is one of the known separate voice mods: vicki-voice.dll, vicki_voice.dll,
+/// mandy-voice.dll or mandy-cutscenes.dll. Case does not matter. Only these exact names count, so
+/// that an unrelated mod (skip-cutscenes.dll, say) never turns the built-in voice off.
+fn is_separate_voice_file(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["vicki-voice.dll", "vicki_voice.dll", "mandy-voice.dll", "mandy-cutscenes.dll"].contains(&n.as_str())
+}
+
+/// The separate voice mod files lying in our own DLL's folder, found once. Looking at the files
+/// on disk gives the same answer whatever order the DLLs load in, unlike `separate_dll`. If any
+/// are there, the built-in voice stands down completely: no hooks, no ini read, no log, no pack.
+/// Only when this DLL came in from a mods folder, where the host loads every DLL: as winmm.dll
+/// the folder is the game's own, a leftover file there is loaded by nothing, and only a voice
+/// DLL that is really loaded (`separate_dll`) keeps the voice's hooks out, as in 3.1. Our own
+/// file is never counted, whatever it is named.
+pub(crate) fn separate_files() -> &'static [String] {
+    static FOUND: OnceLock<Vec<String>> = OnceLock::new();
+    FOUND.get_or_init(|| {
+        if unsafe { crate::AS_PROXY } {
+            return Vec::new();
+        }
+        let Some(own) = crate::SELF_PATH.get() else { return Vec::new() };
+        let own_name = own.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let Some(dir) = own.parent() else { return Vec::new() };
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| is_separate_voice_file(n) && n.to_ascii_lowercase() != own_name)
+            .collect();
+        names.sort();
+        names
+    })
+}
+
 /// Called once by Protagonist Swap's worker: what vicki-voice's DllMain did on attach (pin the
 /// module, note this DLL's path, start the clock, start the worker).
 pub(crate) fn start(self_path: PathBuf) {
@@ -167,7 +203,7 @@ fn resolve(p: &str) -> PathBuf {
 }
 
 /// Unix seconds -> "YYYY-MM-DD HH:MM:SS" (UTC).
-fn utc_text(secs: u64) -> String {
+pub(crate) fn utc_text(secs: u64) -> String {
     let days = (secs / 86400) as i64;
     let rem = secs % 86400;
     // Howard Hinnant's civil_from_days.
@@ -185,6 +221,15 @@ fn utc_text(secs: u64) -> String {
 }
 
 unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
+    // A separate voice mod in the same folder: stand down before touching its ini, log or pack.
+    let others = separate_files();
+    if !others.is_empty() {
+        crate::log(&format!(
+            "vicki voice: a separate voice mod is in the mods folder ({}): the built-in Vicki voice stays off so the two never collide",
+            others.join(", ")
+        ));
+        return 0;
+    }
     let host = win::module_path(std::ptr::null_mut());
     let ini_path = beside_dll("vicki-voice.ini");
     let (cfg, warnings, ini_found) = match std::fs::read_to_string(&ini_path) {
@@ -286,7 +331,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     let mut audio_id = None;
     match archive_path(cfg.archive.as_str(), r"pack\story000\story000.rpf") {
         None => {
-            logring::text("ARCHIVE FAIL story000 auto: no game folder (set archive= in the ini)");
+            logring::text("ARCHIVE FAIL story000 auto: no game folder (set game_dir in protagonist-swap.ini to the folder that holds pack\\story000\\story000.rpf, or archive= in vicki-voice.ini)");
             off_reason = "no archive path".into();
         }
         Some(path) => match open_archive(&path) {
@@ -370,6 +415,11 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         logring::text("HOOKS not installed (state OFF): the game runs untouched");
     } else if let Some(name) = separate {
         let line = format!("HOOKS not installed: a separate {name} is loaded in this process (the built-in voice stays inert)");
+        logring::text(line.clone());
+        crate::log(&format!("vicki voice: {line}"));
+    } else if let crate::copies::Claim::Theirs(path) = crate::copies::claim() {
+        // Another copy of Protagonist Swap claimed the hooks first: this copy's voice stays out.
+        let line = format!("HOOKS not installed: another Protagonist Swap copy already placed its hooks: {path}");
         logring::text(line.clone());
         crate::log(&format!("vicki voice: {line}"));
     } else {
@@ -471,8 +521,7 @@ fn load_pack(cfg: &ini::Cfg) -> Option<Pack> {
     Some(p)
 }
 
-/// `explicit` if set; else `<game dir>\<rel>`, the game dir taken from game-dir.txt beside the
-/// host exe (VODKA writes it), or from the game image's mapped file name.
+/// `explicit` if set; else `<game dir>\<rel>`, the game dir from `game_dir()`.
 fn archive_path(explicit: &str, rel: &str) -> Option<PathBuf> {
     if !explicit.is_empty() {
         return Some(PathBuf::from(explicit));
@@ -480,58 +529,193 @@ fn archive_path(explicit: &str, rel: &str) -> Option<PathBuf> {
     game_dir().map(|d| d.join(rel))
 }
 
-/// The first line of a game-dir.txt, if it names a folder that exists.
-fn dir_from_file(file: &Path) -> Option<PathBuf> {
-    let t = std::fs::read_to_string(file).ok()?;
-    let d = t.trim().trim_start_matches('\u{feff}').lines().next().unwrap_or("").trim();
-    (!d.is_empty() && Path::new(d).is_dir()).then(|| PathBuf::from(d))
+/// The story archive, relative to the game folder.
+const STORY: &str = r"pack\story000\story000.rpf";
+
+/// Whether `d` is a game folder the voice can use: it holds the story archive.
+fn has_story(d: &Path) -> bool {
+    d.join(STORY).is_file()
 }
 
-fn host_is_vodka(host: &Path) -> bool {
-    host.file_name().is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe"))
+/// A path as a person or a launcher writes it, with the BOM, spaces and quotes taken off. An
+/// empty one gives None.
+fn clean_path(s: &str) -> Option<PathBuf> {
+    let s = s.trim_start_matches('\u{feff}').trim().trim_matches('"').trim();
+    (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
-/// The game dir from files and the environment only (no waiting):
-/// 1. game-dir.txt beside the host exe (VODKA writes it; as before), then LARP_GAME_DIR (the VODKA
-/// launcher and larp set it);
-/// 2. CNF / larp-more-better: the exe is `<root>\bin\larp*.exe` and game-dir.txt is in `<root>`;
-/// 3. Darner: DARNER_GAME_DIR (its start .cmd sets it).
-fn game_dir_from_files() -> Option<(PathBuf, &'static str)> {
-    let host = win::module_path(std::ptr::null_mut());
-    if let Some(d) = dir_from_file(&host.with_file_name("game-dir.txt")) {
-        return Some((d, "game-dir.txt beside the host exe"));
-    }
-    // The VODKA launcher writes no game-dir.txt beside vodka.exe (seen 2026-12-21: the voice then
-    // looked in VODKA's image cache and stayed off); it gives the game folder as LARP_GAME_DIR,
-    // as larp does. A folder that holds the story archive is taken.
-    if let Ok(v) = std::env::var("LARP_GAME_DIR") {
-        let d = PathBuf::from(v.trim().trim_matches('"'));
-        if d.join("pack").join("story000").join("story000.rpf").is_file() {
-            return Some((d, "LARP_GAME_DIR"));
-        }
-    }
-    if host_is_vodka(&host) {
-        return None;
-    }
-    if let Some(bin) = host.parent().filter(|b| b.file_name().is_some_and(|n| n.eq_ignore_ascii_case("bin"))) {
-        if let Some(d) = bin.parent().and_then(|root| dir_from_file(&root.join("game-dir.txt"))) {
-            return Some((d, "game-dir.txt in the folder above bin"));
-        }
-    }
-    if let Ok(v) = std::env::var("DARNER_GAME_DIR") {
-        let d = v.trim().trim_matches('"');
-        if !d.is_empty() && Path::new(d).is_dir() {
-            return Some((PathBuf::from(d), "DARNER_GAME_DIR"));
+/// A small text file read as the settings read theirs (UTF-8, UTF-16 with a BOM, else the ANSI
+/// code page).
+fn read_text(file: &Path) -> Option<String> {
+    std::fs::read(file).ok().map(|b| crate::settings::decode(&b))
+}
+
+/// The first line of a game-dir.txt (VODKA, LMB and Hustler write one; LMB's setup may add a BOM).
+fn dir_from_text(text: &str) -> Option<PathBuf> {
+    clean_path(text.trim_start_matches('\u{feff}').lines().next()?)
+}
+
+/// The value of `"gameDir"` in a launcher-config.json (VODKA's launcher), unescaped. A plain
+/// scan, no JSON library: the first `"gameDir"` key followed by a string.
+fn json_game_dir(text: &str) -> Option<PathBuf> {
+    let at = text.find("\"gameDir\"")?;
+    let rest = &text[at + 9..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return (!out.is_empty()).then(|| PathBuf::from(out)),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'u' => {
+                    let hex: String = chars.by_ref().take(4).collect();
+                    out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+                }
+                other => out.push(other),
+            },
+            c => out.push(c),
         }
     }
     None
 }
 
+/// The value of the last `game_dir =` line of a protagonist-swap.ini, taken as settings.rs takes
+/// it (a folder's name may hold a semicolon, so the line is not cut there).
+fn ini_text_game_dir(text: &str) -> Option<PathBuf> {
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .filter(|(k, _)| k.trim().eq_ignore_ascii_case("game_dir"))
+        .last()
+        .and_then(|(_, v)| clean_path(v))
+}
+
+/// Whether a folder's own name is `name` (case ignored).
+fn named(d: &Path, name: &str) -> bool {
+    d.file_name().is_some_and(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// The game dir from files, the environment and the command line (no waiting), looked up once.
+fn game_dir_from_files() -> Option<(PathBuf, &'static str)> {
+    static FOUND: OnceLock<Option<(PathBuf, &'static str)>> = OnceLock::new();
+    FOUND.get_or_init(search_game_dir).clone()
+}
+
+/// Every place a runtime names the game folder, in order of trust: first what this process was
+/// told (it names the copy of the game that is running), then what the player wrote, then the
+/// files the runtimes leave beside themselves. The first folder that holds the story archive is
+/// taken, and every place tried goes into one log line. Only the exact spots each runtime uses
+/// are read, so a stray game-dir.txt higher up (for example in a folder that holds several test
+/// copies) is never taken.
+fn search_game_dir() -> Option<(PathBuf, &'static str)> {
+    let host = win::module_path(std::ptr::null_mut());
+    let host_dir = host.parent().map(Path::to_path_buf);
+    let dll_dir = crate::SELF_PATH.get().and_then(|p| p.parent()).map(Path::to_path_buf);
+    // Where it came from, the file or argument read (if any), and the folder or why there is none.
+    let mut c: Vec<(&'static str, String, Result<PathBuf, &'static str>)> = Vec::new();
+    let from_file = |f: &Path, parse: fn(&str) -> Option<PathBuf>, what: &'static str| match read_text(f) {
+        None => Err("no file"),
+        Some(t) => parse(&t).ok_or(what),
+    };
+
+    // 1. What this process was told: the VODKA launcher, larp and Hustler's START.cmd set
+    //    LARP_GAME_DIR, Darner's start .cmd sets DARNER_GAME_DIR.
+    for k in ["LARP_GAME_DIR", "DARNER_GAME_DIR"] {
+        c.push((k, String::new(), std::env::var(k).ok().and_then(|v| clean_path(&v)).ok_or("not set")));
+    }
+    // 2. The command line: VODKA's launcher, LMB and Darner start `<runtime> run "<game>\<title>.exe"
+    //    --execute` (the title's name varies). An argument that is a file gives its folder.
+    for a in std::env::args_os().skip(1).take(64) {
+        let p = PathBuf::from(&a);
+        if p.is_absolute() && p.is_file() {
+            if let Some(d) = p.parent() {
+                c.push(("the command line", a.to_string_lossy().into_owned(), Ok(d.to_path_buf())));
+            }
+        }
+    }
+    // 3. The player's own word: game_dir in protagonist-swap.ini, read from the file because the
+    //    settings are loaded only once the game is found, after the voice has looked. After what
+    //    the process was told, because it goes stale when the game moves (and on VODKA the image
+    //    check cannot correct it), but before the runtimes' files.
+    match crate::settings::file() {
+        Some(f) => c.push(("game_dir in protagonist-swap.ini", String::new(), from_file(&f, ini_text_game_dir, "not set"))),
+        None => c.push(("game_dir in protagonist-swap.ini", String::new(), Err("no file"))),
+    }
+    // 4. game-dir.txt beside the host exe (VODKA portable), or in <root> when the exe is in
+    //    <root>\bin (LMB, Hustler, CNF); then one folder above the DLL's mods folder (LMB
+    //    <root>\mods).
+    let mut txts: Vec<PathBuf> = Vec::new();
+    if let Some(d) = &host_dir {
+        txts.push(d.join("game-dir.txt"));
+        if named(d, "bin") {
+            if let Some(root) = d.parent() {
+                txts.push(root.join("game-dir.txt"));
+            }
+        }
+    }
+    if let Some(up) = dll_dir.as_deref().filter(|d| named(d, "mods")).and_then(Path::parent) {
+        txts.push(up.join("game-dir.txt"));
+    }
+    for (i, f) in txts.iter().enumerate() {
+        if !txts[..i].contains(f) {
+            c.push(("game-dir.txt", f.display().to_string(), from_file(f, dir_from_text, "empty")));
+        }
+    }
+    // 5. The VODKA launcher's launcher-config.json, "gameDir": portable beside the exe or one
+    //    folder up, else in the launcher's own folders.
+    let mut cfgs: Vec<PathBuf> = Vec::new();
+    for d in host_dir.iter().flat_map(|d| d.ancestors().take(2)) {
+        cfgs.push(d.join("launcher-config.json"));
+    }
+    if let Some(a) = std::env::var_os("APPDATA") {
+        cfgs.push(PathBuf::from(a).join(r"app.skuza.vodka\launcher-config.json"));
+    }
+    if let Some(l) = std::env::var_os("LOCALAPPDATA") {
+        let l = PathBuf::from(l);
+        cfgs.push(l.join(r"vodka\launcher-config.json"));
+        cfgs.push(l.join(r"app.skuza.vodka\launcher-config.json"));
+    }
+    for f in &cfgs {
+        c.push(("gameDir in launcher-config.json", f.display().to_string(), from_file(f, json_game_dir, "no gameDir")));
+    }
+    // 6. The host exe's folder and the one above it (a game unpacked beside the runtime).
+    for d in host_dir.iter().flat_map(|d| d.ancestors().take(2)) {
+        c.push(("the folder of the host exe", String::new(), Ok(d.to_path_buf())));
+    }
+
+    let mut tried: Vec<String> = Vec::new();
+    let mut found = None;
+    for (from, src, d) in c {
+        let at = if src.is_empty() { String::new() } else { format!(" {src}") };
+        let d = match d {
+            Ok(d) => d,
+            Err(why) => {
+                tried.push(format!("{from}{at}: {why}"));
+                continue;
+            }
+        };
+        let ok = has_story(&d);
+        tried.push(format!("{from}{at}: {} ({})", d.display(), if ok { "story archive" } else { "no story archive" }));
+        if ok {
+            found = Some((d, from));
+            break;
+        }
+    }
+    logring::text(format!(
+        "GAMEDIR {}: {}",
+        if found.is_some() { "found" } else { "not found (the game image's folder is tried next)" },
+        tried.join(" | ")
+    ));
+    found
+}
+
 /// For Protagonist Swap's host line: the game dir the voice will use, and where it came from.
-/// archive= in vicki-voice.ini wins (the installer writes it); else the file lookup above; else
-/// it is taken from the game image once mapped (not known at this point).
+/// archive= in vicki-voice.ini wins (the installer writes it); else the lookup above; else it is
+/// taken from the game image once mapped (not known at this point).
+/// With a separate voice mod in the folder, vicki-voice.ini is theirs and is not read.
 pub(crate) fn game_dir_for_log() -> (Option<PathBuf>, &'static str) {
-    if let Some(p) = crate::SELF_PATH.get() {
+    if let Some(p) = crate::SELF_PATH.get().filter(|_| separate_files().is_empty()) {
         if let Ok(t) = std::fs::read_to_string(p.with_file_name("vicki-voice.ini")) {
             let (c, _) = ini::parse(&t);
             if !c.archive.is_empty() {
@@ -567,28 +751,69 @@ pub(crate) fn host_env_note() -> String {
     s
 }
 
+/// The game folder the voice reads the archives from, chosen once: the lookup above, checked
+/// against the folder of the game image once it is mapped; else the image's folder, if it holds
+/// the story archive (a runtime's cache copy of the image does not).
 fn game_dir() -> Option<PathBuf> {
-    let host = win::module_path(std::ptr::null_mut());
-    if let Some((d, _)) = game_dir_from_files() {
-        return Some(d);
-    }
-    // Wait up to a minute for the game image, then ask for its mapped file.
-    for _ in 0..240 {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(choose_game_dir).clone()
+}
+
+fn choose_game_dir() -> Option<PathBuf> {
+    let files = game_dir_from_files();
+    // Wait for the game image: up to 5 s to check a folder already found, up to a minute when
+    // the image's folder is the only place left.
+    let waits = if files.is_some() { 20 } else { 240 };
+    for _ in 0..waits {
         if GAME_BASE.load(Relaxed) != 0 {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
     }
     let base = GAME_BASE.load(Relaxed);
-    if base == 0 {
-        return None;
+    let image_dir = if base == 0 { None } else { mapped_path(base).and_then(|p| p.parent().map(Path::to_path_buf)) };
+    match (files, image_dir) {
+        (Some((d, from)), Some(img)) => {
+            // The hooks know the archive by the file the voice opened: another copy of the same
+            // game passes every check and is then never spliced. The copy that runs wins.
+            if has_story(&img) && !same_dir(&d, &img) {
+                logring::text(format!(
+                    "GAMEDIR WARN the game image runs from {} but {from} gave {}: the image's folder is used, as it is the copy actually running",
+                    img.display(),
+                    d.display()
+                ));
+                return Some(img);
+            }
+            Some(d)
+        }
+        (Some((d, from)), None) => {
+            logring::text(format!("GAMEDIR the game image's folder is not known yet: {} ({from}) is used unchecked", d.display()));
+            Some(d)
+        }
+        (None, Some(img)) => {
+            if has_story(&img) {
+                logring::text(format!("GAMEDIR the game image's folder {} (story archive)", img.display()));
+                return Some(img);
+            }
+            logring::text(format!(
+                "GAMEDIR the game image's folder {} has no story archive: set game_dir in protagonist-swap.ini (or archive= in vicki-voice.ini)",
+                img.display()
+            ));
+            None
+        }
+        (None, None) => None,
     }
-    let image = mapped_path(base)?;
-    // larp keeps a copy of the image under cache\images\larp-image-*: that is not the game folder.
-    if !host_is_vodka(&host) && image.to_string_lossy().to_ascii_lowercase().contains("\\cache\\images\\larp-image-") {
-        return None;
+}
+
+/// Whether two paths name the same folder (through links and junctions when both exist).
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => {
+            let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+            norm(a) == norm(b)
+        }
     }
-    image.parent().map(Path::to_path_buf)
 }
 
 /// The DOS path of the file mapped at `addr`, if it is a mapped file.
@@ -685,8 +910,14 @@ fn find_game_logged(limit_ms: u64) -> Option<(usize, Instant)> {
 }
 
 /// Walks this process's memory for a mapped image whose PE header is the game's (as in
-/// vicki-jumpsuit), told from a copy of the file by code at known places.
+/// vicki-jumpsuit), told from a copy of the file by code at known places. The base the swap's
+/// hooks went in at comes first, so both halves use the same copy; until then, only a copy whose
+/// code is live, executable code is taken.
 unsafe fn find_game() -> Option<usize> {
+    let chosen = crate::CHOSEN_GAME.load(Relaxed);
+    if chosen != 0 {
+        return Some(chosen);
+    }
     let mut addr = 0x10000usize;
     let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
     while addr < 0x7FFF_FFFF_0000 {
@@ -695,7 +926,10 @@ unsafe fn find_game() -> Option<usize> {
         }
         let base = info.BaseAddress as usize;
         let size = info.RegionSize;
-        if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && size >= 0x1000 && is_game_header(base) && is_mapped_image(base) {
+        if info.State == MEM_COMMIT && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0 && size >= 0x1000 && is_game_header(base)
+            && crate::game_copy_check(base, SIGS[0].0).2.is_none()
+            && is_mapped_image(base)
+        {
             return Some(base);
         }
         let next = base.saturating_add(size);
@@ -739,6 +973,18 @@ mod tests {
         assert_eq!(super::utc_text(1_765_584_000), "2025-12-13 00:00:00");
     }
 
+    /// Separate voice mods are told apart from our own DLL and from unrelated files.
+    #[test]
+    fn separate_voice_file_names() {
+        use super::is_separate_voice_file as m;
+        for yes in ["vicki-voice.dll", "Mandy-Voice.DLL", "vicki_voice.dll", "VICKI_VOICE.DLL", "mandy-cutscenes.dll"] {
+            assert!(m(yes), "{yes}");
+        }
+        for no in ["protagonist-swap.dll", "winmm.dll", "-voice.dll", "-cutscenes.dll", "vicki-voice.ini", "vicki-voice.pack", "mandy-voice.dll.bak", "voice.dll", "vickivoice.dll", "skip-cutscenes.dll", "no-cutscenes.dll", "other-voice.dll"] {
+            assert!(!m(no), "{no}");
+        }
+    }
+
     /// The startup sequence on the real files, as the worker runs it: the DLL's own loader and
     /// parser (incl. the builder-parity checks) on the real pack, the guard, and the full range
     /// check (every range's original CRC) on the real story000.rpf, read-only. Ignored by
@@ -778,5 +1024,76 @@ mod tests {
         let mut b = vec![0u8; 4096];
         super::read_full(&f, 0, &mut b).expect("read");
         eprintln!("story000.rpf size {size} fileid {id} crc32[0,4096) 0x{:08x}", crate::voice::crc::crc32(&b));
+    }
+}
+
+#[cfg(test)]
+mod gamedir_tests {
+    use super::{clean_path, dir_from_text, ini_text_game_dir, json_game_dir, read_text, same_dir};
+    use std::path::PathBuf;
+
+    #[test]
+    fn launcher_config_game_dir_is_read() {
+        let j = "{\"paths\":{\"gameDir\":\"D:\\\\Games\\\\GTA VI\",\"larpExe\":\"x\"}}";
+        assert_eq!(json_game_dir(j), Some(PathBuf::from(r"D:\Games\GTA VI")));
+        let spaced = "{ \"paths\" : { \"gameDir\" : \"C:\\\\G\\u00e9\" } }";
+        assert_eq!(json_game_dir(spaced), Some(PathBuf::from("C:\\G\u{e9}")));
+        assert_eq!(json_game_dir("{\"gameDir\":\"\"}"), None);
+        assert_eq!(json_game_dir("{}"), None);
+    }
+
+    #[test]
+    fn clean_path_takes_off_bom_spaces_and_quotes() {
+        assert_eq!(clean_path("\u{feff}C:\\Game files\\GTA\r"), Some(PathBuf::from(r"C:\Game files\GTA")));
+        assert_eq!(clean_path("  \"D:\\Jeux vid\u{e9}o\\GTA\"  "), Some(PathBuf::from("D:\\Jeux vid\u{e9}o\\GTA")));
+        assert_eq!(clean_path("\" \""), None);
+        assert_eq!(clean_path("   "), None);
+    }
+
+    #[test]
+    fn game_dir_txt_first_line_only() {
+        assert_eq!(dir_from_text("\u{feff}C:\\G\r\nsecond line\r\n"), Some(PathBuf::from(r"C:\G")));
+        assert_eq!(dir_from_text("\"C:\\My Games\\GTA\"\n"), Some(PathBuf::from(r"C:\My Games\GTA")));
+        assert_eq!(dir_from_text(""), None);
+        assert_eq!(dir_from_text("\r\nC:\\G"), None);
+    }
+
+    /// game-dir.txt as files: UTF-8 with a BOM, UTF-16LE with a BOM (PowerShell 5's Out-File) and
+    /// the ANSI code page, all read through the settings' own decoder.
+    #[test]
+    fn game_dir_txt_encodings() {
+        let dir = std::env::temp_dir().join(format!("pswap-gamedir-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("game-dir.txt");
+        std::fs::write(&f, b"\xEF\xBB\xBFC:\\Game files\\GTA\r\n").unwrap();
+        assert_eq!(read_text(&f).as_deref().and_then(dir_from_text), Some(PathBuf::from(r"C:\Game files\GTA")));
+        let mut wide = vec![0xFF, 0xFE];
+        for u in "\"E:\\Jeux vid\u{e9}o\\GTA\"\r\n".encode_utf16() {
+            wide.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&f, &wide).unwrap();
+        assert_eq!(read_text(&f).as_deref().and_then(dir_from_text), Some(PathBuf::from("E:\\Jeux vid\u{e9}o\\GTA")));
+        std::fs::write(&f, b"D:\\Jeux vid\xE9o\\GTA\r\n").unwrap();
+        let d = read_text(&f).as_deref().and_then(dir_from_text).unwrap();
+        let s = d.to_string_lossy();
+        assert!(s.starts_with("D:\\Jeux vid") && s.ends_with("o\\GTA"), "{s}");
+        assert_eq!(read_text(&dir.join("missing.txt")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ini_game_dir_last_line_wins_and_comments_are_skipped() {
+        let t = "mod = on\r\n; game_dir = no\r\ngame_dir = \"C:\\Old\"\r\nGame_Dir = C:\\My Games; Old\\GTA\r\nmenu_key = F8\r\n";
+        assert_eq!(ini_text_game_dir(t), Some(PathBuf::from(r"C:\My Games; Old\GTA")));
+        assert_eq!(ini_text_game_dir("mod = on\r\ngame_dir = \r\n"), None);
+        assert_eq!(ini_text_game_dir("mod = on\r\n"), None);
+    }
+
+    #[test]
+    fn same_dir_ignores_case_and_trailing_slash() {
+        assert!(same_dir(&PathBuf::from(r"Z:\No Such\Game"), &PathBuf::from(r"z:\no such\game\")));
+        assert!(!same_dir(&PathBuf::from(r"Z:\No Such\Game"), &PathBuf::from(r"Z:\No Such\Game2")));
+        let t = std::env::temp_dir();
+        assert!(same_dir(&t, &PathBuf::from(t.to_string_lossy().to_uppercase())));
     }
 }

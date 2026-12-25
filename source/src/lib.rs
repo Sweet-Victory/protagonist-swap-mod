@@ -1,7 +1,7 @@
 //! The Protagonist Swap mod, a standalone DLL (grown out of the Vicky mod): it loads into the
 //! runtime (Darner, larp/CNF or VODKA), finds the game's image in memory, places its hooks ("a lead
 //! wears", `wears`), reads its settings from `protagonist-swap.ini` (`settings`), and has a
-//! menu on F5 (`ui`, with `iat` hiding its keys from the game while it is open, `grid` for the
+//! menu on Page Up (`ui`, with `iat` hiding its keys from the game while it is open, `grid` for the
 //! picker's layout, and `pics`, `ttdb` and `bc7` for the characters' pictures). `datapatch`
 //! (the Vicky mod's two outfit-data changes in memory) is kept but not used.
 //!
@@ -15,6 +15,7 @@
 #![allow(non_snake_case, static_mut_refs, clippy::missing_safety_doc)]
 
 mod bc7;
+mod copies;
 #[allow(dead_code)]
 mod datapatch;
 mod exports;
@@ -41,8 +42,9 @@ mod shots;
 use std::ffi::c_void;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{HMODULE, SYSTEMTIME, TRUE};
@@ -51,14 +53,17 @@ use windows_sys::Win32::System::LibraryLoader::{
     DisableThreadLibraryCalls, GetModuleFileNameW, GetProcAddress, LoadLibraryW,
 };
 use windows_sys::Win32::System::Memory::{
-    MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_EXECUTE,
+    PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS,
+    VirtualQuery,
 };
 use windows_sys::Win32::System::SystemInformation::{GetLocalTime, GetSystemDirectoryW};
 use windows_sys::Win32::System::SystemServices::DLL_PROCESS_ATTACH;
 use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcess, GetCurrentProcessId};
 
 
-const VERSION: &str = "3.1";
+/// The mod's version. It is written in the log's "loaded" line and in the menu's title.
+pub(crate) const VERSION: &str = "3.1.1";
 
 /// The hosts the built-in voice starts on. The installer (install.ps1) looks for this exact text
 /// in the DLL's bytes before it installs on a host other than VODKA; it is written into the
@@ -115,6 +120,7 @@ static mut AS_PROXY: bool = false;
 pub unsafe extern "system" fn DllMain(module: HMODULE, reason: u32, _reserved: *mut c_void) -> BOOL {
     if reason == DLL_PROCESS_ATTACH {
         DisableThreadLibraryCalls(module);
+        copies::SELF_MODULE.store(module as usize, Relaxed);
         let path = module_path(module);
         let as_proxy = path
             .file_name()
@@ -200,7 +206,15 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         Some(_) => None,
     };
     let voice_host = voice_why_not.is_none();
-    if voice_host {
+    // The claim against other copies in this process (`copies`): made here, before the voice
+    // starts, so that the first copy loaded owns the voice and the hooks, and any copy loaded
+    // with it or after it starts nothing at all (no second voice, pack or log).
+    let guard_failed = copies::open();
+    let claimed_by = match copies::claim() {
+        copies::Claim::Theirs(path) => Some(path),
+        copies::Claim::Ours | copies::Claim::NoGuard => None,
+    };
+    if voice_host && claimed_by.is_none() {
         if let Some(path) = SELF_PATH.get() {
             voice::start(path.clone());
         }
@@ -233,7 +247,24 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         game_dir.as_ref().map_or("not known yet".to_string(), |d| d.display().to_string()),
         voice::host_env_note()
     ));
-    if voice_host {
+    // This copy, and every copy lying where the host loads mods from (by folder listing only).
+    for line in copies::report(&host) {
+        log(&line);
+    }
+    if let Some(line) = guard_failed {
+        log(&line);
+    }
+    if let Some(path) = claimed_by {
+        log(&format!("standing down: another Protagonist Swap copy was loaded first and owns the voice and the hooks: {path}"));
+        return 0;
+    }
+    if voice_host && !voice::separate_files().is_empty() {
+        log(&format!(
+            "vicki voice: built in but OFF on {}: a separate voice mod is in this DLL's folder ({})",
+            kind.unwrap_or("?"),
+            voice::separate_files().join(", ")
+        ));
+    } else if voice_host {
         log(&format!(
             "vicki voice: built in and started on {} ({VOICE_HOSTS}; vicki-voice.ini/.pack/.log beside this DLL); gate OFF until the swap's hooks are in and the settings are read{}",
             kind.unwrap_or("?"),
@@ -250,52 +281,93 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     }
 
     // The game's image: looked for every 0.25 s for up to five minutes (the runtime maps it
-    // some time after the start).
-    let mut game = 0usize;
-    for _ in 0..1200 {
-        if let Some(base) = find_game() {
-            game = base;
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    if game == 0 {
-        log("game NOT found within five minutes (another game version?): the mod stays off");
-        return 0;
-    }
-    log(&format!("game found at 0x{game:X} (game_scarlett_master.exe 1.0.2.1)"));
-    if let Some(line) = settings::reload() {
-        log(&line);
-    }
-
-    // The hooks: once the code at every hook's place has been as this build has it for 3 s
-    // (the runtime may still be setting the code up right after the image appears).
-    let mut steady = 0;
+    // some time after the start). A copy that fails (its code never steadies, or the hooks do not
+    // go in) is put on `tried` and the next one is looked for, until the five minutes are up.
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let mut tried: Vec<usize> = Vec::new();
+    let mut skipped: Vec<usize> = Vec::new();
+    let mut found_any = false;
     let mut installed = false;
-    for _ in 0..1200 {
-        steady = if wears::code_ready(game) { steady + 1 } else { 0 };
-        if steady >= 12 {
+    loop {
+        let Some((game, ty, protect, same_alloc)) = find_game(&tried, &mut skipped) else {
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+        found_any = true;
+        log(&format!(
+            "game found at 0x{game:X} (game_scarlett_master.exe 1.0.2.1; {}, code page protection 0x{protect:X}, code in {} allocation as the header)",
+            mem_type_name(ty),
+            if same_alloc { "the same" } else { "another" }
+        ));
+        if let Some(line) = settings::reload() {
+            log(&line);
+        }
+
+        // The hooks: once the code at every hook's place has been as this build has it for 3 s
+        // (the runtime may still be setting the code up right after the image appears), and its
+        // code page is still live, executable code.
+        let mut steady = 0;
+        for _ in 0..1200 {
+            steady = if wears::code_ready(game) && game_copy_check(game, wears::APPLY_OUTFIT).2.is_none() {
+                steady + 1
+            } else {
+                0
+            };
+            if steady >= 12 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if steady < 12 {
+            log(&format!("the game's code at 0x{game:X} never looked as this build has it: looking for another copy"));
+        } else {
+            // Only one copy of the mod in a process may place the hooks: the first to claim.
+            if let copies::Claim::Theirs(path) = copies::claim() {
+                log(&format!("standing down: another Protagonist Swap copy already placed its hooks: {path}"));
+                return 0;
+            }
             match wears::install(game) {
                 Ok(()) => {
                     installed = true;
+                    CHOSEN_GAME.store(game, Relaxed);
                     // Only now may the voice's gate open (the swap is really in).
                     settings::set_swap_active();
+                    break;
                 }
-                Err(e) => log(&format!("the hooks were NOT placed, the mod stays off: {e}")),
+                // Some hooks are already live in this copy: moving on to another one would leave
+                // them calling into a mod set up for a different base.
+                Err(e) if hook::wrote_any() => {
+                    log(&format!("the hooks were NOT placed, the mod stays off (some were written, so no other copy is tried): {e}"));
+                    break;
+                }
+                Err(e) => log(&format!("the hooks were NOT placed at 0x{game:X}: {e}; looking for another copy")),
             }
+        }
+        tried.push(game);
+        if Instant::now() >= deadline {
             break;
         }
-        std::thread::sleep(Duration::from_millis(250));
     }
-    if !installed && steady < 12 {
-        log("the game's code never looked as this build has it: the mod stays off");
+    if !installed {
+        if !found_any {
+            log("game NOT found within five minutes (another game version?): the mod stays off");
+        } else if !hook::wrote_any() {
+            log("no copy of the game took the hooks within five minutes: the mod stays off");
+        }
+        settings::set_swap_failed();
+        if !found_any {
+            return 0;
+        }
     }
 
     // Vicki's outfit data in memory (`datapatch`): off in this release. Searching the game's
     // memory took over a minute and changed only copies the game does not dress her from (seen
     // on 2026-12-05); look 14's plain skin comes as its own look 15, by the game's composer, in
     // a later version.
-    // The menu (F5), with the menu's keys hidden from the game while it is open.
+    // The menu (Page Up by default), with the menu's keys hidden from the game while it is open.
     if installed {
         log(&iat::install());
         std::thread::spawn(ui::run);
@@ -313,10 +385,13 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         std::thread::sleep(Duration::from_secs(1));
     }
 }
-/// Walks this process's memory for the start of a mapped image whose PE header is the game's.
-/// Headers are read with ReadProcessMemory, so a page that goes away meanwhile is only a failed
-/// read.
-unsafe fn find_game() -> Option<usize> {
+/// Walks this process's memory for the start of a mapped image whose PE header is the game's,
+/// and returns its base, the header region's type and the code page's protection. Bases in
+/// `tried` are passed over. A copy whose code is not live, executable code (a read-only view of
+/// the file, say) is passed over too, and logged once (its base is kept in `skipped`). Also
+/// returned: whether the code page is in the same allocation as the header, for the log. Headers
+/// are read with ReadProcessMemory, so a page that goes away meanwhile is only a failed read.
+unsafe fn find_game(tried: &[usize], skipped: &mut Vec<usize>) -> Option<(usize, u32, u32, bool)> {
     let process = GetCurrentProcess();
     let mut addr = 0x10000usize;
     let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
@@ -330,12 +405,25 @@ unsafe fn find_game() -> Option<usize> {
         if info.State == MEM_COMMIT
             && info.Protect & (PAGE_NOACCESS | PAGE_GUARD) == 0
             && size >= 0x1000
+            && !tried.contains(&base)
             && is_game_header(process, base)
-            // A copy of the file (Darner keeps one) has the same header: only the mapped image
-            // has this build's code at the hooks' places.
-            && wears::code_ready(base)
         {
-            return Some(base);
+            let (ty, protect, fault, same_alloc) = game_copy_check(base, wears::APPLY_OUTFIT);
+            match fault {
+                Some(why) => {
+                    if !skipped.contains(&base) {
+                        skipped.push(base);
+                        log(&format!(
+                            "passed over a copy of the game at 0x{base:X} ({}, code page protection 0x{protect:X}): {why}",
+                            mem_type_name(ty)
+                        ));
+                    }
+                }
+                // A copy of the file (Darner keeps one) has the same header: only the mapped
+                // image has this build's code at the hooks' places.
+                None if wears::code_ready(base) => return Some((base, ty, protect, same_alloc)),
+                None => {}
+            }
         }
         let next = base.saturating_add(size);
         if next <= addr {
@@ -344,6 +432,57 @@ unsafe fn find_game() -> Option<usize> {
         addr = next;
     }
     None
+}
+
+/// The base the swap's hooks went in at (0 until then). The voice takes it, so both halves use
+/// the same copy of the game.
+pub(crate) static CHOSEN_GAME: AtomicUsize = AtomicUsize::new(0);
+
+/// Any of the execute rights a code page may have.
+const EXECUTABLE: u32 = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+
+/// Why a copy's code page is no use, from what VirtualQuery says of it, or `None` when it is
+/// live, executable code. Whether the code is in the same allocation as the header is not asked
+/// here: a runtime that maps the image section by section gives each section its own allocation,
+/// and a read-only view of the file is already turned away as not executable. It is only logged.
+fn code_page_fault(state: u32, protect: u32) -> Option<&'static str> {
+    if state != MEM_COMMIT {
+        Some("its code page is not committed")
+    } else if protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 {
+        Some("its code page is guarded or not accessible")
+    } else if protect & EXECUTABLE == 0 {
+        Some("its code is not executable")
+    } else {
+        None
+    }
+}
+
+/// The header region's type, the code page's protection, why the copy of the game at `base` is
+/// no use (`None` when its code at `base + code_rva` is live, executable code), and whether that
+/// code page is in the same allocation as the header (for the log only). Used by the voice's own
+/// search as well.
+pub(crate) unsafe fn game_copy_check(base: usize, code_rva: usize) -> (u32, u32, Option<&'static str>, bool) {
+    let size = std::mem::size_of::<MEMORY_BASIC_INFORMATION>();
+    let mut header: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    let mut code: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    if VirtualQuery(base as *const c_void, &mut header, size) == 0 {
+        return (0, 0, Some("its header is gone"), false);
+    }
+    if VirtualQuery(base.saturating_add(code_rva) as *const c_void, &mut code, size) == 0 {
+        return (header.Type, 0, Some("its code page cannot be queried"), false);
+    }
+    let fault = code_page_fault(code.State, code.Protect);
+    (header.Type, code.Protect, fault, code.AllocationBase == header.AllocationBase)
+}
+
+/// The name of a region's type, as the log writes it.
+fn mem_type_name(ty: u32) -> &'static str {
+    match ty {
+        MEM_IMAGE => "IMAGE",
+        MEM_MAPPED => "MAPPED",
+        MEM_PRIVATE => "PRIVATE",
+        _ => "type unknown",
+    }
 }
 
 unsafe fn is_game_header(process: *mut c_void, base: usize) -> bool {
@@ -367,4 +506,35 @@ unsafe fn is_game_header(process: *mut c_void, base: usize) -> bool {
     u16_at(pe + 4) == GAME_MACHINE
         && u32_at(pe + 8) == GAME_TIMESTAMP
         && (size == GAME_SIZE_OF_IMAGE || size == HUSTLER_SIZE_OF_IMAGE)
+}
+
+#[cfg(test)]
+mod gamefind_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE};
+
+    #[test]
+    fn code_page_fault_takes_only_live_code() {
+        assert_eq!(code_page_fault(MEM_COMMIT, PAGE_EXECUTE_READ), None);
+        assert_eq!(code_page_fault(MEM_COMMIT, PAGE_EXECUTE_WRITECOPY), None);
+        // A read-only view of the file (#38): readable, the same bytes, but not code.
+        assert!(code_page_fault(MEM_COMMIT, PAGE_READONLY).is_some());
+        assert!(code_page_fault(MEM_COMMIT, PAGE_READWRITE).is_some());
+        assert!(code_page_fault(MEM_RESERVE, 0).is_some());
+        assert!(code_page_fault(MEM_COMMIT, PAGE_EXECUTE_READ | PAGE_GUARD).is_some());
+    }
+
+    #[test]
+    fn game_copy_check_on_this_test_exe() {
+        // This test's own code is live code of its exe's image; a heap buffer is not code.
+        let here = game_copy_check_on_this_test_exe as *const () as usize;
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        unsafe { VirtualQuery(here as *const c_void, &mut info, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
+        let image = info.AllocationBase as usize;
+        let (ty, _, fault, same_alloc) = unsafe { game_copy_check(image, here - image) };
+        assert_eq!((mem_type_name(ty), fault, same_alloc), ("IMAGE", None, true));
+        let data = vec![0u8; 0x10000];
+        let at = data.as_ptr() as usize;
+        assert!(unsafe { game_copy_check(at, 0) }.2.is_some());
+    }
 }
