@@ -789,7 +789,10 @@ impl Lead {
                 // save's clothes in place of some of hers): two thirds leaves room both ways.
                 // With the files asked for early (`ready_early`) the game should no longer
                 // hand such an outfit over at a load at all; this stays for what is left.
-                let bodiless = pieces.is_some() && of > 0 && !hers && held * 3 < of * 2;
+                let few = pieces.is_some() && of > 0 && !hers && held * 3 < of * 2;
+                // Local fix: a customized outfit can fall under two thirds of the whole look by
+                // its clothes, hair and make-up alone. Before it is refused, its body is counted.
+                let bodiless = few && !pieces.as_ref().is_some_and(|p| self.body_kept(p, filed));
                 let through = match mode {
                     Wardrobe::On => !bodiless,
                     _ => !hers && !bodiless,
@@ -960,6 +963,36 @@ impl Lead {
         }
     }
 
+    /// Local fix: whether an outfit with too few pieces of the worn look still has the
+    /// character's body (see `body_held`). Said once for each outfit.
+    fn body_kept(&self, pieces: &[(u32, u32)], filed: u32) -> bool {
+        let worn = self.wearing_pieces.lock().map(|p| p.clone()).unwrap_or_default();
+        let split = crate::profile::split(&worn, crate::registry::body_flag);
+        let own = self.own_look.load(Relaxed) as u64;
+        if !split.usable() || own == 0 {
+            return false;
+        }
+        let Some(own) = look_pieces(own).filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let (kept, body, theirs) = body_held(pieces, &split.body, &own);
+        if let Ok(mut said) = BODY_SAID.lock() {
+            if !said.contains(&(filed, kept)) && said.len() < 1024 {
+                said.push((filed, kept));
+                say(format_args!(
+                    "local fix: {}: outfit filed {filed:#010x}: {} of {} body pieces, {} of {} of the character's alone: {}",
+                    self.name,
+                    body.0,
+                    body.1,
+                    theirs.0,
+                    theirs.1,
+                    if kept { "the body is there, let through" } else { "no body" }
+                ));
+            }
+        }
+        kept
+    }
+
     /// Reads the pieces of the look the lead now wears, for the guard, and writes them down.
     fn note_pieces(&self, look: usize, _who: &str) {
         let pieces = look_pieces(look as u64).unwrap_or_default();
@@ -1002,6 +1035,20 @@ fn swap_in(lead: &Lead, regs: &mut Regs, what: &str, ped: u64) {
     if let Some(own) = stand_in {
         regs.rdx = own;
     }
+}
+
+/// Local fix: the outfits `Lead::body_kept` has written down.
+static BODY_SAID: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+
+/// Local fix: whether `pieces` hold the character's body: two thirds of `body` (the worn look's
+/// body pieces) and half of those the lead's own look (`own`) has not. The second count matters:
+/// an invisible lead still has the pieces both share. Also gives both counts, held and all.
+fn body_held(pieces: &[(u32, u32)], body: &[(u32, u32)], own: &[(u32, u32)]) -> (bool, (usize, usize), (usize, usize)) {
+    let held = body.iter().filter(|p| pieces.contains(p)).count();
+    let theirs: Vec<_> = body.iter().filter(|p| !own.contains(p)).collect();
+    let theirs_held = theirs.iter().filter(|p| pieces.contains(p)).count();
+    let kept = !theirs.is_empty() && held * 3 >= body.len() * 2 && theirs_held * 2 >= theirs.len();
+    (kept, (held, body.len()), (theirs_held, theirs.len()))
 }
 
 /// Whether `pieces` hold one of Lucia's own body parts.
@@ -3252,4 +3299,160 @@ pub fn code_ready(base: usize) -> bool {
         && check(CREATE_PLAYER, &CREATE_PLAYER_PROLOGUE)
         && call(WRAPPER_DRESS_SITE, APPLY_OUTFIT)
         && call(EVERY_FRAME_SITE, EVERY_FRAME_TARGET)
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::body_held;
+
+    // From a player's log of 2026-12-26: Vicki's body, the pieces of Lucia's outfit on record,
+    // a customized Vicki the old check refused, and a Lucia with no body.
+    const VICKI: [(u32, u32); 28] = [
+        (0x614a8cef, 0x44e21c90),
+        (0x4d156356, 0x44e21c90),
+        (0x49ac91c5, 0x44e21c90),
+        (0x0e906361, 0x44e21c90),
+        (0x322b75c7, 0x44e21c90),
+        (0xadb206b7, 0x44e21c90),
+        (0xd8e95667, 0x44e21c90),
+        (0xe76ee9cc, 0x44e21c90),
+        (0x9a20772d, 0x44e21c90),
+        (0xb233fc57, 0x44e21c90),
+        (0x85de0416, 0x44e21c90),
+        (0x9349b1d7, 0x44e21c90),
+        (0x56c8472f, 0x44e21c90),
+        (0x103632d5, 0x44e21c90),
+        (0x3f39c350, 0x44e21c90),
+        (0xc05b9e31, 0x44e21c90),
+        (0x535c3858, 0x44e21c90),
+        (0x4a8df156, 0x44e21c90),
+        (0x3845e72b, 0x44e21c90),
+        (0x55bc168d, 0x44e21c90),
+        (0x01f83d44, 0x44e21c90),
+        (0x9187134f, 0x44e21c90),
+        (0x9c73231c, 0x44e21c90),
+        (0xc16b785b, 0x44e21c90),
+        (0x0a4780c5, 0x44e21c90),
+        (0x2ad6cf0d, 0x44e21c90),
+        (0x72c83830, 0x44e21c90),
+        (0x4ddc4266, 0x44e21c90),
+    ];
+    const LUCIA: [(u32, u32); 26] = [
+        (0xadb206b7, 0x44e21c90),
+        (0x9a20772d, 0x44e21c90),
+        (0x3f39c350, 0x44e21c90),
+        (0x535c3858, 0x44e21c90),
+        (0x4a8df156, 0x44e21c90),
+        (0x3845e72b, 0x44e21c90),
+        (0x55bc168d, 0x44e21c90),
+        (0x01f83d44, 0x44e21c90),
+        (0x9187134f, 0x44e21c90),
+        (0x9c73231c, 0x44e21c90),
+        (0xc16b785b, 0x44e21c90),
+        (0x0a4780c5, 0x44e21c90),
+        (0x75e3010b, 0x44e21c90),
+        (0xccf95e21, 0x44e21c90),
+        (0xee9bfb75, 0x44e21c90),
+        (0x2e50b2e8, 0x44e21c90),
+        (0x776b20b8, 0x44e21c90),
+        (0x5305781b, 0x44e21c90),
+        (0x72c83830, 0x44e21c90),
+        (0x4f23a9d1, 0x44e21c90),
+        (0x43ba13e0, 0x44e21c90),
+        (0xfae3b5ea, 0x44e21c90),
+        (0x814ac328, 0x44e21c90),
+        (0xf3566a4d, 0x44e21c90),
+        (0x2a7b538b, 0x44e21c90),
+        (0xa2a8f72c, 0x44e21c90),
+    ];
+    const CUSTOM: [(u32, u32); 35] = [
+        (0x41102f7b, 0x44e21c90),
+        (0x614a8cef, 0x44e21c90),
+        (0x0e906361, 0x44e21c90),
+        (0x322b75c7, 0x44e21c90),
+        (0xadb206b7, 0x44e21c90),
+        (0xd8e95667, 0x44e21c90),
+        (0xe76ee9cc, 0x44e21c90),
+        (0x9a20772d, 0x44e21c90),
+        (0x85de0416, 0x44e21c90),
+        (0x9349b1d7, 0x44e21c90),
+        (0x56c8472f, 0x44e21c90),
+        (0x3f39c350, 0x44e21c90),
+        (0xc05b9e31, 0x44e21c90),
+        (0x535c3858, 0x44e21c90),
+        (0x4a8df156, 0x44e21c90),
+        (0x3845e72b, 0x44e21c90),
+        (0x55bc168d, 0x44e21c90),
+        (0x01f83d44, 0x44e21c90),
+        (0x9187134f, 0x44e21c90),
+        (0x9c73231c, 0x44e21c90),
+        (0xc16b785b, 0x44e21c90),
+        (0x0a4780c5, 0x44e21c90),
+        (0x4ddc4266, 0x44e21c90),
+        (0xf420be98, 0x44e21c90),
+        (0x75e3010b, 0x44e21c90),
+        (0x09002d44, 0x44e21c90),
+        (0x2e50b2e8, 0x44e21c90),
+        (0x776b20b8, 0x44e21c90),
+        (0x5305781b, 0x44e21c90),
+        (0x72c83830, 0x44e21c90),
+        (0x855365a0, 0x44e21c90),
+        (0x7c29d1b6, 0x44e21c90),
+        (0x887bdc26, 0x44e21c90),
+        (0x09003326, 0x44e21c90),
+        (0x6539db49, 0x44e21c90),
+    ];
+    const INVISIBLE: [(u32, u32); 32] = [
+        (0x41102f7b, 0x44e21c90),
+        (0xadb206b7, 0x44e21c90),
+        (0x9a20772d, 0x44e21c90),
+        (0x3f39c350, 0x44e21c90),
+        (0x535c3858, 0x44e21c90),
+        (0x4a8df156, 0x44e21c90),
+        (0x3845e72b, 0x44e21c90),
+        (0x55bc168d, 0x44e21c90),
+        (0x01f83d44, 0x44e21c90),
+        (0x9187134f, 0x44e21c90),
+        (0x9c73231c, 0x44e21c90),
+        (0xc16b785b, 0x44e21c90),
+        (0x0a4780c5, 0x44e21c90),
+        (0x75e3010b, 0x44e21c90),
+        (0xccf95e21, 0x44e21c90),
+        (0xee9bfb75, 0x44e21c90),
+        (0x2e50b2e8, 0x44e21c90),
+        (0x776b20b8, 0x44e21c90),
+        (0x5305781b, 0x44e21c90),
+        (0x72c83830, 0x44e21c90),
+        (0x4f23a9d1, 0x44e21c90),
+        (0x43ba13e0, 0x44e21c90),
+        (0xfae3b5ea, 0x44e21c90),
+        (0x814ac328, 0x44e21c90),
+        (0xf3566a4d, 0x44e21c90),
+        (0x2a7b538b, 0x44e21c90),
+        (0xa2a8f72c, 0x44e21c90),
+        (0x855365a0, 0x44e21c90),
+        (0x7c29d1b6, 0x44e21c90),
+        (0x887bdc26, 0x44e21c90),
+        (0x09003326, 0x44e21c90),
+        (0x40bf0c35, 0x44e21c90),
+    ];
+
+    #[test]
+    fn customized_vicki_has_her_body() {
+        assert_eq!(body_held(&CUSTOM, &VICKI, &LUCIA), (true, (23, 28), (10, 15)));
+    }
+
+    #[test]
+    fn an_invisible_lead_has_not() {
+        assert_eq!(body_held(&INVISIBLE, &VICKI, &LUCIA), (false, (13, 28), (0, 15)));
+        assert!(!body_held(&[], &VICKI, &LUCIA).0);
+    }
+
+    #[test]
+    fn shared_pieces_alone_are_not_a_body() {
+        // Two thirds of the body, all but one piece of it shared with the lead.
+        let body: Vec<(u32, u32)> = (0..30).map(|i| (i, 1)).collect();
+        assert!(!body_held(&body[..22], &body, &body[..21]).0);
+        assert!(!body_held(&body, &body, &body).0);
+    }
 }
