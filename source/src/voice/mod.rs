@@ -427,6 +427,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
             hooks::install_h2();
             // Hustler: its own reads of the game's files (overlapped ReadFile, then the wait).
             hooks::install_hustler_reads();
+            hooks::install_tequila_reads();
         } else {
             logring::text("HOOK H2 off by ini");
         }
@@ -473,6 +474,17 @@ fn load_pack(cfg: &ini::Cfg) -> Option<Pack> {
     let inside = !path.exists() && SELF_PATH.get().is_some();
     if inside {
         path = SELF_PATH.get().unwrap().clone();
+        // TEQUILA_PR_PACK_V2: use an independently obtained original voice pack.
+        // Never copy or redistribute the original recordings with this patch.
+        if win::embedded_pack(&path).is_err() {
+            for name in ["protagonist-swap.dll.disabled", "protagonist-swap.dll.off", "protagonist-swap.dll.bak"] {
+                let candidate = beside_dll(name);
+                if candidate != path && candidate.is_file() && win::embedded_pack(&candidate).is_ok() {
+                    path = candidate;
+                    break;
+                }
+            }
+        }
     }
     let loaded = if inside { win::embedded_pack(&path) } else { win::load_pack(&path, cfg.pack_ram) };
     let data = match loaded {
