@@ -80,10 +80,21 @@ pub fn first_overlap(ranges: &[Range], last_end: u64, o: u64, n: u64) -> Option<
 
 /// Walks the ranges from `i` that overlap `[o, o+buf.len())` and splices each (state ARMED),
 /// or only reports it (DRYRUN), or reports it as missed (OFF). `blob` is the pack's blob.
-pub fn apply(ranges: &[Range], blob: &[u8], mut i: usize, o: u64, buf: &mut [u8], state: u8, cfg: Cfg, mut on: impl FnMut(Event)) {
+#[cfg(test)]
+pub fn apply(ranges: &[Range], blob: &[u8], i: usize, o: u64, buf: &mut [u8], state: u8, cfg: Cfg, on: impl FnMut(Event)) {
+    apply_with(ranges, |_| Some(blob), i, o, buf, state, cfg, on)
+}
+
+/// A range retains its offset in its own file. None skips an inactive source, including for
+/// dry-run events and statistics. The caller captures one settings snapshot for the whole read.
+pub fn apply_with<'a>(ranges: &[Range], source: impl Fn(u32) -> Option<&'a [u8]>, mut i: usize, o: u64, buf: &mut [u8], state: u8, cfg: Cfg, mut on: impl FnMut(Event)) {
     let end = o.saturating_add(buf.len() as u64);
     while i < ranges.len() && ranges[i].abs < end {
         let r = ranges[i];
+        let Some(blob) = source(r.line) else {
+            i += 1;
+            continue;
+        };
         let s = r.abs;
         let e = r.end();
         let lo = o.max(s);

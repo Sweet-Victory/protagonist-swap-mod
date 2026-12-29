@@ -69,8 +69,8 @@ pub static SPLICES: AtomicU64 = AtomicU64::new(0);
 pub static SPLICE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub static DRYRUNS: AtomicU64 = AtomicU64::new(0);
 pub static MISSED: AtomicU64 = AtomicU64::new(0);
-pub static DEC_VICKI: AtomicU64 = AtomicU64::new(0);
-pub static DEC_LUCIA: AtomicU64 = AtomicU64::new(0);
+pub static DEC_REPLACEMENT: AtomicU64 = AtomicU64::new(0);
+pub static DEC_ORIGINAL: AtomicU64 = AtomicU64::new(0);
 pub static DEC_AMBIG: AtomicU64 = AtomicU64::new(0);
 pub static XAPU_CALLS: AtomicU64 = AtomicU64::new(0);
 /// How many MISSED lines were written per reason (the first 20 each).
@@ -225,14 +225,14 @@ pub fn summary_lines(t: u64) -> Vec<String> {
 
 pub fn total_line(t: u64, distinct_lines: u64) -> String {
     format!(
-        "TOTAL t={t}s splices={} cut_splices={} lines={distinct_lines} bytes={} missed={} dryrun={} decoder vicki={} lucia={} ambiguous={} logdrop={} (calls H1={} H2={} H4={})",
+        "TOTAL t={t}s splices={} cut_splices={} lines={distinct_lines} bytes={} missed={} dryrun={} decoder replacement={} original={} ambiguous={} logdrop={} (calls H1={} H2={} H4={})",
         l(&SPLICES),
         l(&CUT_SPLICES),
         l(&SPLICE_BYTES),
         l(&MISSED),
         l(&DRYRUNS),
-        l(&DEC_VICKI),
-        l(&DEC_LUCIA),
+        l(&DEC_REPLACEMENT),
+        l(&DEC_ORIGINAL),
         l(&DEC_AMBIG),
         l(&crate::voice::logring::LOGDROP),
         l(&H1.calls),

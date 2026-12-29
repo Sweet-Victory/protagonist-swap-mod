@@ -190,22 +190,17 @@ pub(crate) fn log(line: &str) {
 
 unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     let host = module_path(std::ptr::null_mut());
-    // PRIVATE build: the built-in vicki-voice starts first, as vicki-voice.dll's own worker did
-    // right after its attach (its own thread: reads vicki-voice.ini, loads the pack, checks the
-    // archive; its hooks stay inert until the settings below open the gate). Its read hook (H2)
-    // is the host exe's own import of ntdll!NtReadFile, which VODKA, larp (CNF, larp-more-better)
-    // and Darner all read the game's files through. VODKA: from its mods folder only (as in the
-    // build proven on 0.7.3). larp* and darner*: from a mods folder or as winmm.dll. On every host
-    // the exe must import NtReadFile, or the voice is not started.
+    // Audio reads can live in a different module from input and the game image.
+    // Use the same module for the startup check and the voice worker.
     let kind = host_kind(&host);
-    let has_ntreadfile = voice::host_imports_ntreadfile();
-    let voice_why_not: Option<String> = match kind {
-        None => Some(format!("host exe {} is not vodka.exe, larp*.exe or darner*.exe", host.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
-        Some("vodka") if AS_PROXY => Some("vodka.exe with this DLL as winmm.dll (VODKA: use its mods folder)".to_string()),
-        Some(_) if !has_ntreadfile => Some("the host exe does not import ntdll!NtReadFile (the voice's read hook)".to_string()),
-        Some(_) => None,
+    let voice_target = match kind {
+        None => Err(format!("unsupported host {}", host.display())),
+        Some("vodka") if AS_PROXY => Err("vodka.exe with this DLL as winmm.dll (VODKA: use its mods folder)".to_string()),
+        Some(runtime) => voice::read_host(runtime).ok_or_else(|| {
+            format!("no ntdll!NtReadFile import in the {runtime} audio runtime")
+        }),
     };
-    let voice_host = voice_why_not.is_none();
+    let voice_host = voice_target.is_ok();
     // The claim against other copies in this process (`copies`): made here, before the voice
     // starts, so that the first copy loaded owns the voice and the hooks, and any copy loaded
     // with it or after it starts nothing at all (no second voice, pack or log).
@@ -214,10 +209,8 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         copies::Claim::Theirs(path) => Some(path),
         copies::Claim::Ours | copies::Claim::NoGuard => None,
     };
-    if voice_host && claimed_by.is_none() {
-        if let Some(path) = SELF_PATH.get() {
-            voice::start(path.clone());
-        }
+    if let (Ok(target), None, Some(path)) = (&voice_target, &claimed_by, SELF_PATH.get()) {
+        voice::start(path.clone(), *target);
     }
     let how = if AS_PROXY {
         let bound = exports::VS_SLOTS.iter().filter(|&&s| s != 0).count();
@@ -264,10 +257,11 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
             kind.unwrap_or("?"),
             voice::separate_files().join(", ")
         ));
-    } else if voice_host {
+    } else if let Ok(target) = voice_target {
         log(&format!(
-            "vicki voice: built in and started on {} ({VOICE_HOSTS}; vicki-voice.ini/.pack/.log beside this DLL); gate OFF until the swap's hooks are in and the settings are read{}",
+            "custom voices: started on {} ({VOICE_HOSTS}); audio reads via {}; gate OFF until the swap's hooks are in and the settings are read{}",
             kind.unwrap_or("?"),
+            module_path(target as HMODULE).display(),
             match voice::separate_dll() {
                 Some(name) => format!("; a separate {name} is loaded: the built-in voice will place NO hooks"),
                 None => String::new(),
@@ -275,8 +269,8 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         ));
     } else {
         log(&format!(
-            "vicki voice: not started: {} ({VOICE_HOSTS})",
-            voice_why_not.unwrap_or_default()
+            "custom voices: not started: {} ({VOICE_HOSTS})",
+            voice_target.unwrap_err()
         ));
     }
 

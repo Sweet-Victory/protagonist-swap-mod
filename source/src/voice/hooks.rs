@@ -299,10 +299,11 @@ unsafe fn finish(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, buf: *mut u8, r
         account(ctx, hook, st, h, arch_of(ctx, &r), o, n);
     }
     let Some(p) = ctx.pack.as_ref() else { return };
-    let Some(i) = splice::first_overlap(&p.ranges, p.last_end, o, n) else {
+    let selected = crate::voice::GATE.load(Relaxed);
+    let Some(i) = p.first_overlap(o, n, selected) else {
         // The bytes asked for overlapped a range but fewer arrived.
         if n < requested {
-            if let Some(i) = splice::first_overlap(&p.ranges, p.last_end, o, requested) {
+            if let Some(i) = p.first_overlap(o, requested, selected) {
                 let r = *id.get_or_insert_with(|| win::file_id(h));
                 if arch_of(ctx, &r) == Arch::Story {
                     let rg = p.ranges[i];
@@ -338,13 +339,14 @@ unsafe fn finish(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, buf: *mut u8, r
     }
     // PRIVATE build: the gate again, right at the splice decision (it may have gone off while
     // this read was in the original).
-    if !crate::voice::gate_on() {
+    let mask = selected & crate::voice::GATE.load(Relaxed);
+    if mask & p.available == 0 {
         return;
     }
     let state = crate::voice::STATE.load(Acquire);
     let cfg = splice::Cfg { verify: ctx.cfg.verify, partial: ctx.cfg.partial };
     let slice = std::slice::from_raw_parts_mut(buf, n as usize);
-    splice::apply(&p.ranges, p.blob, i, o, slice, state, cfg, |e| match e {
+    splice::apply_with(&p.ranges, |line| p.blob(line, mask), i, o, slice, state, cfg, |e| match e {
         Event::Splice { range, lo, hi, crc, written } => {
             if written {
                 stats::SPLICES.fetch_add(1, Relaxed);
@@ -403,7 +405,8 @@ unsafe fn file_pos(h: HANDLE) -> Option<u64> {
 /// make `o` wrong). False (and a `nooffset` miss on story000) if not.
 unsafe fn pointer_read_ok(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, o: u64, n: u64, id: &mut Option<Result<FileId, u32>>) -> bool {
     let Some(p) = ctx.pack.as_ref() else { return true };
-    if splice::first_overlap(&p.ranges, p.last_end, o, n).is_none() {
+    // Check every possible source here. A menu change can enable Vicki before finish().
+    if p.first_overlap(o, n, p.available).is_none() {
         return true;
     }
     if file_pos(h) == Some(o + n) {
@@ -426,7 +429,7 @@ unsafe extern "system" fn h2(fh: HANDLE, ev: HANDLE, apc: *mut u8, apc_ctx: *mut
         return real(fh, ev, apc, apc_ctx, iosb, buf, len, byte_off, key);
     }
     // PRIVATE build: the gate off, the read passes through untouched (as with no voice mod).
-    let ctx = if crate::voice::gate_on() { crate::voice::ctx().filter(|c| c.pack.is_some() || c.cfg.log_reads) } else { None };
+    let ctx = crate::voice::active_ctx();
     // Phase 0 log build: with the gate off, reads inside cut_window are still observed (log
     // only; nothing spliced, not counted in STATS).
     let cut = if ctx.is_none() { crate::voice::ctx().filter(|c| c.cfg.cut_window.is_some()) } else { None };
@@ -493,7 +496,7 @@ unsafe fn h2_after(ctx: &Ctx, fh: HANDLE, iosb: *mut Iosb, buf: *mut u8, len: u3
             cut_pending(ctx, 2, fh, o, len as u64, st as u32, true);
         }
         let (Some(p), Some(o)) = (ctx.pack.as_ref(), explicit) else { return };
-        let Some(i) = splice::first_overlap(&p.ranges, p.last_end, o, len as u64) else { return };
+        let Some(i) = p.first_overlap(o, len as u64, crate::voice::GATE.load(Relaxed)) else { return };
         let rg = p.ranges[i];
         miss(ctx, 2, s, fh, o, len as u64, Some(i), rg.abs.max(o), rg.end().min(o + len as u64), Miss::Pending { status: st as u32 });
         return;
@@ -540,7 +543,7 @@ unsafe extern "system" fn h1(h: HANDLE, buf: *mut u8, len: u32, nread: *mut u32,
     }
     let real: ReadFileFn = std::mem::transmute(REAL_H1.load(Acquire));
     // PRIVATE build: the gate off, the read passes through untouched (as with no voice mod).
-    let ctx = if crate::voice::gate_on() { crate::voice::ctx().filter(|c| c.pack.is_some() || c.cfg.log_reads) } else { None };
+    let ctx = crate::voice::active_ctx();
     // Phase 0 log build: the gate off, cut_window reads are still observed (log only).
     let cut = if ctx.is_none() { crate::voice::ctx().filter(|c| c.cfg.cut_window.is_some()) } else { None };
     let pre = if (ctx.is_some() || cut.is_some()) && ov.is_null() { file_pos(h) } else { None };
@@ -629,7 +632,7 @@ unsafe fn h1_after(ctx: &Ctx, h: HANDLE, buf: *mut u8, len: u32, nread: *mut u32
         // offsets overlap a range is logged as `pending`, file not checked.
         cut_pending(ctx, 1, h, o, len as u64, le, true);
         let Some(p) = ctx.pack.as_ref() else { return };
-        let Some(i) = splice::first_overlap(&p.ranges, p.last_end, o, len as u64) else { return };
+        let Some(i) = p.first_overlap(o, len as u64, crate::voice::GATE.load(Relaxed)) else { return };
         let rg = p.ranges[i];
         miss(ctx, 1, s, h, o, len as u64, Some(i), rg.abs.max(o), rg.end().min(o + len as u64), Miss::Pending { status: le });
         return;
@@ -667,7 +670,7 @@ unsafe extern "system" fn h5(h: HANDLE, buf: *mut u8, len: u32, nread: *mut u32,
         return r;
     }
     let le = GetLastError();
-    let Some(ctx) = (if crate::voice::gate_on() { crate::voice::ctx().filter(|c| c.pack.is_some() || c.cfg.log_reads) } else { None }) else {
+    let Some(ctx) = crate::voice::active_ctx() else {
         return r;
     };
     let off = (*ov).Anonymous.Anonymous;
@@ -693,7 +696,7 @@ unsafe extern "system" fn h6(h: HANDLE, ov: *const OVERLAPPED, n: *mut u32, wait
     if p[0] != 0 && p[0] == h as usize && p[3] == ov as usize {
         PENDING.with(|c| c.set([0; 5]));
         if r != 0 && !n.is_null() && *n > 0 {
-            if let Some(ctx) = (if crate::voice::gate_on() { crate::voice::ctx().filter(|c| c.pack.is_some() || c.cfg.log_reads) } else { None }) {
+            if let Some(ctx) = crate::voice::active_ctx() {
                 stats::H1.calls.fetch_add(1, Relaxed);
                 let got = (*n as u64).min(p[2] as u64);
                 finish(ctx, 1, &stats::H1, h, p[1] as *mut u8, p[2] as u64, p[4] as u64, got, None, false, false);
@@ -794,14 +797,14 @@ unsafe fn h4_probe(ctx: &Ctx, a0: usize, a1: usize, a2: usize, a3: usize) {
     if hits.is_empty() {
         return;
     }
-    let vicki = hits.iter().any(|q| q.kind == 1);
-    let lucia = hits.iter().any(|q| q.kind == 0);
-    let class: u8 = match (vicki, lucia) {
+    let replacement = hits.iter().any(|q| q.kind == 1);
+    let original = hits.iter().any(|q| q.kind == 0);
+    let class: u8 = match (replacement, original) {
         (true, false) => 0,
         (false, true) => 1,
         _ => 2,
     };
-    [&stats::DEC_VICKI, &stats::DEC_LUCIA, &stats::DEC_AMBIG][class as usize].fetch_add(1, Relaxed);
+    [&stats::DEC_REPLACEMENT, &stats::DEC_ORIGINAL, &stats::DEC_AMBIG][class as usize].fetch_add(1, Relaxed);
     let line = hits[0].line as usize;
     if let Some(c) = ctx.dec_written.get(line * 3 + class as usize) {
         if c.fetch_add(1, Relaxed) < 3 {
@@ -837,9 +840,46 @@ fn self_ref(addr: usize) -> String {
     win::describe(addr)
 }
 
-/// H2: vodka.exe's import of ntdll!NtReadFile (at load).
-pub fn install_h2() {
-    let host = crate::import_host();
+/// Darner Native's system/files.rs reads game archives with ReadFile on synchronous
+/// handles, with an OVERLAPPED supplying the 64-bit position. Its NtReadFile path
+/// sees other traffic. Use the existing H1 handler and its usual validation.
+/// This path and the legacy game-slot watcher must never both own REAL_H1.
+fn darner_native_h1(base: usize) {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    let Some(slot) = win::import_slot(base, "kernel32.dll", "ReadFile") else {
+        logring::text("HOOK H1 Darner Native FAIL missing ReadFile import");
+        return;
+    };
+    let kernel = unsafe { GetModuleHandleW(win::wide("kernel32.dll").as_ptr()) };
+    let Some(read) = (unsafe { GetProcAddress(kernel, b"ReadFile\0".as_ptr()) }) else {
+        logring::text("HOOK H1 Darner Native FAIL missing ReadFile");
+        return;
+    };
+    let original = read as usize;
+    if read_slot(slot) != Some(original) {
+        logring::text("HOOK H1 Darner Native REFUSED ReadFile already redirected");
+        return;
+    }
+    REAL_H1_FIRST.store(original, SeqCst);
+    REAL_H1.store(original, SeqCst);
+    let ok = unsafe { swap_slot(slot, original, h1 as *const () as usize) };
+    logring::text(format!("HOOK H1 ReadFile darner_native.dll {}", if ok { "ok" } else { "FAILED" }));
+}
+
+fn is_native_audio(selected: usize, native: usize) -> bool {
+    native != 0 && selected == native
+}
+
+#[test]
+fn darner_needs_matching_native_audio_module() {
+    assert!(!is_native_audio(0, 0));
+    assert!(!is_native_audio(111, 0));
+    assert!(!is_native_audio(111, 222));
+    assert!(is_native_audio(222, 222));
+}
+
+/// H2 uses the runtime module selected at startup, after pack checks pass.
+pub fn install_h2(host: usize) {
     let Some(slot) = win::import_slot(host, "ntdll.dll", "NtReadFile") else {
         logring::text("HOOK H2 FAIL import slot not found");
         return;
@@ -894,7 +934,16 @@ pub fn watchdog_lines() -> Vec<String> {
 
 /// H1 and H4: waits for VODKA to fill each slot with a pointer into vodka.exe, waits a little
 /// more for its title hooks, swaps, then watches the slots for good.
-pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: Instant) {
+pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: Instant, audio: usize) {
+    let native = unsafe { GetModuleHandleW(win::wide("darner_native.dll").as_ptr()) } as usize;
+    let darner = is_native_audio(audio, native);
+    if darner && cfg.hook_h1 {
+        darner_native_h1(native);
+        if !cfg.hook_h4 {
+            logring::text("HOOK H4 off by ini");
+            return;
+        }
+    }
     let host = crate::import_host();
     let Some((vlo, vhi)) = win::image_range(host) else {
         logring::text("HOOK H1/H4 FAIL: the host exe's image size unreadable");
@@ -907,6 +956,7 @@ pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: 
         (cfg.hook_h4, "H4 XApuEnqueueCommand", 1usize, H4_SLOT_RVA, h4 as *const () as usize, &REAL_H4, &REAL_H4_FIRST),
     ] {
         let short = name.split(' ').next().unwrap_or(name);
+        if darner && hook == 0 && enabled { continue; }
         if !enabled {
             logring::text(format!("HOOK {short} off by ini"));
             continue;
@@ -1053,7 +1103,7 @@ mod tests {
         cfg.log_level = 0;
         let ctx = Box::new(Ctx {
             cfg,
-            pack: Some(p),
+            pack: Some(crate::voice::Tracks::single(crate::voice::Role::Vicki, p)),
             story_id: Some(story_id),
             audio_id: Some(audio_id),
             line_hits: vec![AtomicU32::new(0)].into_boxed_slice(),
@@ -1063,7 +1113,7 @@ mod tests {
         crate::voice::CTX.store(Box::into_raw(ctx), SeqCst);
         crate::voice::STATE.store(crate::voice::splice::ARMED, SeqCst);
         // PRIVATE build: the user's gate on (the gate-off case is at the end).
-        crate::voice::GATE.store(true, SeqCst);
+        crate::voice::GATE.store(crate::voice::VICKI, SeqCst);
         unsafe {
             REAL_H1.store(proc("kernel32.dll", b"ReadFile\0"), SeqCst);
             REAL_H2.store(proc("ntdll.dll", b"NtReadFile\0"), SeqCst);
@@ -1086,6 +1136,19 @@ mod tests {
         let ok = unsafe { h1(ha, buf.as_mut_ptr(), 0x200, &mut n, &mut ov) };
         assert!(ok != 0 && n == 0x200);
         assert_eq!(buf, &expected[0x3080..0x3280], "H1 OVERLAPPED partial");
+
+        // Darner Native: synchronous handle and OVERLAPPED position, full range.
+        let mut place: OVERLAPPED = unsafe { std::mem::zeroed() };
+        place.Anonymous.Anonymous.Offset = 0x2F00;
+        let mut native_bytes = vec![0u8; 0x300];
+        for (gate, handle, want) in [
+            (0, ha, &archive), (crate::voice::VICKI, hb, &archive), (crate::voice::VICKI, ha, &expected),
+        ] {
+            crate::voice::GATE.store(gate, SeqCst);
+            let ok = unsafe { h1(handle, native_bytes.as_mut_ptr(), 0x300, &mut n, &mut place) };
+            assert!(ok != 0 && n == 0x300);
+            assert_eq!(native_bytes, &want[0x2F00..0x3200]);
+        }
 
         // H1 on the other archive at the same offsets: untouched.
         fb.seek(SeekFrom::Start(0x2F00)).unwrap();
@@ -1212,7 +1275,7 @@ mod tests {
 
         // PRIVATE build: the gate off with splicing ARMED: H1 and H2 pass every read through
         // untouched and do not even count it (as with no voice mod).
-        crate::voice::GATE.store(false, SeqCst);
+        crate::voice::GATE.store(0, SeqCst);
         let (c1, c2) = (stats::H1.calls.load(SeqCst), stats::H2.calls.load(SeqCst));
         let s0 = stats::SPLICES.load(SeqCst);
         fa.seek(SeekFrom::Start(0x2F00)).unwrap();
@@ -1229,11 +1292,11 @@ mod tests {
         assert_eq!((stats::H1.calls.load(SeqCst), stats::H2.calls.load(SeqCst)), (c1, c2), "gate off: not even counted");
         assert_eq!(stats::SPLICES.load(SeqCst), s0);
         // On again: spliced again.
-        crate::voice::GATE.store(true, SeqCst);
+        crate::voice::GATE.store(crate::voice::VICKI, SeqCst);
         let mut buf = vec![0u8; 0x200];
         unsafe { h2(ha, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut iosb, buf.as_mut_ptr(), 0x200, &off, std::ptr::null()) };
         assert_eq!(buf, &expected[0x2F80..0x3180], "gate on again: spliced");
-        crate::voice::GATE.store(false, SeqCst);
+        crate::voice::GATE.store(0, SeqCst);
 
         // ---- Phase 0 log build: cut_window reads observed, gate on or off; nothing changes ----
         let p2 = crate::voice::pack::Pack::parse(leak(pack(archive.len() as u64, &[(0, 16, crate::voice::crc::crc32(&archive[..16]))], &ranges, &[]))).unwrap();
@@ -1243,7 +1306,7 @@ mod tests {
         cfg.cut_log = 0;
         let ctx2 = Box::new(Ctx {
             cfg,
-            pack: Some(p2),
+            pack: Some(crate::voice::Tracks::single(crate::voice::Role::Vicki, p2)),
             story_id: Some(story_id),
             audio_id: Some(audio_id),
             line_hits: vec![AtomicU32::new(0)].into_boxed_slice(),
@@ -1293,16 +1356,46 @@ mod tests {
         assert_eq!(c(0, |s| &s.pending) + c(0, |s| &s.async_), a0 + 1);
         drop(fo);
         // Gate on: spliced exactly as before, counted as gate_on and as a cutscene splice.
-        crate::voice::GATE.store(true, SeqCst);
+        crate::voice::GATE.store(crate::voice::VICKI, SeqCst);
         let (gon, cs0) = (c(1, |s| &s.gate_on), stats::CUT_SPLICES.load(SeqCst));
         let off: i64 = 0x2F80;
         let mut buf = vec![0u8; 0x200];
         unsafe { h2(ha, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut iosb, buf.as_mut_ptr(), 0x200, &off, std::ptr::null()) };
         assert_eq!(buf, &expected[0x2F80..0x3180], "cut, gate on: spliced as before");
         assert_eq!((c(1, |s| &s.gate_on), stats::CUT_SPLICES.load(SeqCst)), (gon + 1, cs0 + 1));
-        crate::voice::GATE.store(false, SeqCst);
+        crate::voice::GATE.store(0, SeqCst);
         assert!(stats::cut_lines(1)[1].starts_with("CUTSTATS t=1s H2 reads="));
 
+        // A single Native read can span Jason, unchanged bytes and Lucia. Load the
+        // two packs from disk so the role lookup, guards and blob offsets all run.
+        use crate::voice::{CUSTOM, FEMALE, MALE, VICKI};
+        let guards = [(0, 16, crate::voice::crc::crc32(&archive[..16]))];
+        let other = RangeIn {
+            abs: 0x2f40, orig: archive[0x2f40..0x2f80].to_vec(), repl: vec![0x5a; 64], line_id: 42,
+        };
+        let len = archive.len() as u64;
+        std::fs::write(dir.join(FEMALE), pack(len, &guards, &ranges, &[])).unwrap();
+        std::fs::write(dir.join(MALE), pack(len, &guards, &[other], &[])).unwrap();
+        let cfg = crate::voice::ini::Cfg { log_level: 0, pack_ram: true, ..Default::default() };
+        let tracks = crate::voice::load_tracks(
+            &cfg, &fa, len, &dir.join(FEMALE), &dir.join(MALE), &dir.join("vicki-voice.pack"), None,
+        ).unwrap().unwrap();
+        assert_eq!(tracks.lines.len(), 2);
+        let both = Box::new(Ctx {
+            cfg, pack: Some(tracks), story_id: Some(story_id), audio_id: Some(audio_id),
+            line_hits: (0..2).map(|_| AtomicU32::new(0)).collect(),
+            line_bits: vec![AtomicU64::new(0)].into_boxed_slice(),
+            dec_written: (0..6).map(|_| AtomicU32::new(0)).collect(),
+        });
+        crate::voice::CTX.store(Box::into_raw(both), SeqCst);
+        expected[0x2f40..0x2f80].fill(0x5a);
+        for (gate, handle, want) in [(VICKI, ha, &archive), (CUSTOM, hb, &archive), (CUSTOM, ha, &expected)] {
+            crate::voice::GATE.store(gate, SeqCst);
+            let ok = unsafe { h1(handle, native_bytes.as_mut_ptr(), 0x300, &mut n, &mut place) };
+            assert!(ok != 0 && n == 0x300);
+            assert_eq!(native_bytes, &want[0x2f00..0x3200]);
+        }
+        crate::voice::GATE.store(0, SeqCst);
         crate::voice::STATE.store(crate::voice::splice::OFF, SeqCst);
         drop((fa, fb));
         let _ = std::fs::remove_dir_all(&dir);

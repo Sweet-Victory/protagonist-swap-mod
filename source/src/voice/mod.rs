@@ -1,14 +1,6 @@
-//! PRIVATE build: vicki-voice as a module of protagonist_swap.dll (see `start` and `GATE`; the
-//! rest is vicki-voice's code as it was, its `crate::` paths now `crate::voice::`).
-//!
-//! vicki-voice.dll: plays Lucia's dialogue in Vicki's voice by splicing same-size re-encoded
-//! Opus data into the game's reads of story000.rpf, in memory. Game files are never touched.
-//!
-//! VODKA loads it from its `mods` folder (any DLL there is loaded; no exports needed). Beside the
-//! DLL: `vicki-voice.ini` (settings, read once), `vicki-voice.pack` (the data, PACK-FORMAT.md)
-//! and `vicki-voice.log`.
-//!
-//! Plan: research\voice\inject\LOADING-PLAN.md; formats: PACK-FORMAT.md.
+//! Independent custom dialogue packs for Lucia and Jason, with the original optional Vicki
+//! fallback. See CUSTOM-VOICES.md and PACK-FORMAT.md. Reads of story000.rpf are changed
+//! in memory only. All candidates share the upstream archive and read safety checks.
 
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 
@@ -22,6 +14,7 @@ pub(crate) mod logring;
 // parser checks; as a crate root vicki-voice exported them, nested here they would warn.
 #[allow(dead_code)]
 mod pack;
+mod routes;
 mod splice;
 mod stats;
 mod win;
@@ -44,6 +37,8 @@ use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
 use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcess, GetCurrentProcessId};
 
 use pack::Pack;
+use routes::{Role, Tracks};
+pub(crate) use routes::{CUSTOM, VICKI};
 use win::FileId;
 
 const DLL_VERSION: &str = "0.1.0";
@@ -67,7 +62,7 @@ const SIGS: [(usize, &[u8]); 4] = [
 /// What the hooks read. Published once (CTX) after the pack and the guard; never freed.
 pub struct Ctx {
     pub cfg: ini::Cfg,
-    pub pack: Option<Pack>,
+    pub pack: Option<Tracks>,
     pub story_id: Option<FileId>,
     pub audio_id: Option<FileId>,
     /// SPLICE count per line (for "the first 3 per line" at log level 2).
@@ -107,14 +102,21 @@ pub(crate) fn ctx() -> Option<&'static Ctx> {
 // calls `start` first thing. The ini, the pack and the log are still `vicki-voice.ini`,
 // `vicki-voice.pack` and `vicki-voice.log` beside the DLL.
 
-/// The user's switch, as Protagonist Swap's settings make it (vicki_voice on, the mod on and Lucia
-/// playing as Vicki): checked by H1 and H2 on every read and again right before a splice. Off:
-/// the read passes through untouched. Never touches CTX or STATE (the guard's verdict).
-pub(crate) static GATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Settings are published independently of pack loading. Only Vicki depends on the model.
+/// A single atomic snapshot prevents mixing two settings during the same write.
+pub(crate) static GATE: AtomicU8 = AtomicU8::new(0);
 
 #[inline]
-pub(crate) fn gate_on() -> bool {
-    GATE.load(Relaxed)
+fn active_ctx() -> Option<&'static Ctx> {
+    let mask = GATE.load(Relaxed);
+    if mask == 0 {
+        return None;
+    }
+    ctx().filter(|c| c.pack.as_ref().is_some_and(|p| p.available & mask != 0))
+}
+
+pub(crate) fn vicki_available() -> bool {
+    ctx().is_some_and(|c| c.pack.as_ref().is_some_and(|p| p.available & VICKI != 0))
 }
 
 /// A separate vicki-voice.dll in this process (by either of its file names): if so the built-in
@@ -165,7 +167,7 @@ pub(crate) fn separate_files() -> &'static [String] {
 
 /// Called once by Protagonist Swap's worker: what vicki-voice's DllMain did on attach (pin the
 /// module, note this DLL's path, start the clock, start the worker).
-pub(crate) fn start(self_path: PathBuf) {
+pub(crate) fn start(self_path: PathBuf, read_host: usize) {
     // Pinned: never unloaded while the slots and our threads point into it.
     let mut pinned: HMODULE = std::ptr::null_mut();
     unsafe {
@@ -174,7 +176,7 @@ pub(crate) fn start(self_path: PathBuf) {
     let _ = SELF_PATH.set(self_path);
     let _ = START.set(Instant::now());
     unsafe {
-        CreateThread(std::ptr::null(), 0, Some(worker), std::ptr::null(), 0, std::ptr::null_mut());
+        CreateThread(std::ptr::null(), 0, Some(worker), read_host as *const c_void, 0, std::ptr::null_mut());
     }
 }
 
@@ -220,12 +222,12 @@ pub(crate) fn utc_text(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}", rem / 3600, rem / 60 % 60, rem % 60)
 }
 
-unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
+unsafe extern "system" fn worker(read_host: *mut c_void) -> u32 {
     // A separate voice mod in the same folder: stand down before touching its ini, log or pack.
     let others = separate_files();
     if !others.is_empty() {
         crate::log(&format!(
-            "vicki voice: a separate voice mod is in the mods folder ({}): the built-in Vicki voice stays off so the two never collide",
+            "vicki voice: a separate voice mod is in the mods folder ({}): custom voices and the Vicki fallback stay off",
             others.join(", ")
         ));
         return 0;
@@ -247,10 +249,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         host.display(),
         GetCurrentProcessId()
     ));
-    logring::text(format!(
-        "VV built into Protagonist Swap; gate {} until Protagonist Swap's settings are read (vicki_voice on + mod on + Lucia as Vicki)",
-        if gate_on() { "ON" } else { "OFF" }
-    ));
+    logring::text("VV custom voices follow the protagonist slots. Only the Vicki fallback uses the Vicki model and vicki_voice switch.");
     if let Some(name) = separate_dll() {
         let line = format!("VV a separate {name} is loaded in this process: the built-in voice places NO hooks (remove one of the two)");
         logring::text(line.clone());
@@ -321,10 +320,8 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         Some((a, b)) => format!("DECODER layout ptr_off=0x{a:x} len_off=0x{b:x}"),
     });
 
-    // The pack.
-    let pack = load_pack(cfg);
-
-    // The archives and the guard.
+    // Validate each candidate against the same open archive before publishing any ranges.
+    let mut pack = None;
     let mut state = splice::OFF;
     let mut off_reason = String::new();
     let mut story_id = None;
@@ -342,40 +339,14 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
             Ok((file, size, id)) => {
                 logring::text(format!("ARCHIVE story000 {} size {size} fileid {id}", path.display()));
                 story_id = Some(id);
-                match &pack {
-                    None => off_reason = "no pack".into(),
-                    Some(p) => {
-                        if size == p.header.archive_size {
-                            logring::text(format!("GUARD story000 size ok {size}"));
-                        }
-                        let t0 = Instant::now();
-                        let r = guard::check(p, size, cfg.dry_run, |o, b| read_full(&file, o, b));
-                        match r {
-                            Ok(s) => {
-                                logring::text(format!("GUARD {n}/{n} CRC ok {} ms", t0.elapsed().as_millis(), n = p.guards.len()));
-                                if cfg.verify_ranges {
-                                    let t1 = Instant::now();
-                                    match guard::check_ranges(p, |o, b| read_full(&file, o, b)) {
-                                        Ok(bytes) => {
-                                            logring::text(format!("RANGES {n}/{n} original CRC ok ({bytes} bytes) {} ms", t1.elapsed().as_millis(), n = p.ranges.len()));
-                                            state = s;
-                                        }
-                                        Err(e) => {
-                                            logring::text(e.log_line());
-                                            off_reason = e.reason().into();
-                                        }
-                                    }
-                                } else {
-                                    logring::text("RANGES check off by ini (partial splices are not CRC-checked)");
-                                    state = s;
-                                }
-                            }
-                            Err(e) => {
-                                logring::text(e.log_line());
-                                off_reason = e.reason().into();
-                            }
-                        }
+                match load_tracks(cfg, &file, size, &beside_dll(FEMALE), &beside_dll(MALE), &resolve(&cfg.pack),
+                                  SELF_PATH.get().map(PathBuf::as_path)) {
+                    Ok(Some(tracks)) => {
+                        pack = Some(tracks);
+                        state = if cfg.dry_run { splice::DRYRUN } else { splice::ARMED };
                     }
+                    Ok(None) => off_reason = "no usable voice packs".into(),
+                    Err(reason) => off_reason = reason,
                 }
             }
         },
@@ -424,14 +395,15 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         crate::log(&format!("vicki voice: {line}"));
     } else {
         if cfg.hook_h2 {
-            hooks::install_h2();
+            hooks::install_h2(read_host as usize);
             // Hustler: its own reads of the game's files (overlapped ReadFile, then the wait).
             hooks::install_hustler_reads();
         } else {
             logring::text("HOOK H2 off by ini");
         }
         if cfg.hook_h1 || cfg.hook_h4 {
-            std::thread::spawn(move || game_and_slots(cfg));
+            let audio = read_host as usize;
+            std::thread::spawn(move || game_and_slots(cfg, audio));
         } else {
             logring::text("HOOK H1 off by ini");
             logring::text("HOOK H4 off by ini");
@@ -466,29 +438,83 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     }
 }
 
-fn load_pack(cfg: &ini::Cfg) -> Option<Pack> {
-    let mut path = resolve(&cfg.pack);
+const FEMALE: &str = "fem-protag-voice.pack";
+const MALE: &str = "male-protag-voice.pack";
+
+/// A missing female pack permits the legacy fallback. A broken or inaccessible custom pack
+/// stays silent on the replacement side so we never unexpectedly substitute a different voice.
+fn load_tracks(cfg: &ini::Cfg, file: &std::fs::File, size: u64, fem: &Path, male: &Path,
+               legacy: &Path, own_dll: Option<&Path>) -> Result<Option<Tracks>, String> {
+    let exists = |path: &Path| match path.try_exists() {
+        Ok(b) => b,
+        Err(e) => {
+            logring::text(format!("PACK access error {} {e}", path.display()));
+            true // Attempt this path and report failure. Never treat a permissions error as absence.
+        }
+    };
+    let load = |role: Role, path: &Path, inside: bool| {
+        let p = load_pack(cfg, path, inside)?;
+        let t0 = Instant::now();
+        if let Err(e) = guard::check(&p, size, cfg.dry_run, |off, b| read_full(file, off, b)) {
+            logring::text(format!("VOICE {role:?} disabled ({}) {}", e.reason(), e.log_line()));
+            return None;
+        }
+        if cfg.verify_ranges {
+            if let Err(e) = guard::check_ranges(&p, |off, b| read_full(file, off, b)) {
+                logring::text(format!("VOICE {role:?} disabled ({}) {}", e.reason(), e.log_line()));
+                return None;
+            }
+        }
+        logring::text(format!("VOICE {role:?} ready, {} lines, {} guards, {} ranges (verify_ranges={}) {} ms",
+                              p.lines.len(), p.guards.len(), p.ranges.len(), cfg.verify_ranges, t0.elapsed().as_millis()));
+        Some(p)
+    };
+    let female = if exists(fem) {
+        load(Role::Lucia, fem, false).map(|p| (Role::Lucia, p))
+    } else {
+        let fallback = if exists(legacy) {
+            load(Role::Vicki, legacy, false)
+        } else {
+            own_dll.and_then(|path| load(Role::Vicki, path, true))
+        };
+        fallback.map(|p| (Role::Vicki, p))
+    };
+    let male = if exists(male) { load(Role::Jason, male, false) } else { None };
+    let selection = format!("VOICE Lucia={} Jason={}", match &female {
+        Some((Role::Vicki, _)) => "Vicki fallback",
+        Some(_) => "custom",
+        None => "original",
+    }, if male.is_some() { "custom" } else { "original" });
+    let tracks = Tracks::join(female, male)?;
+    logring::text(selection);
+    Ok(tracks)
+}
+
+fn load_pack(cfg: &ini::Cfg, path: &Path, inside: bool) -> Option<Pack> {
     let t0 = Instant::now();
-    // One-file build: with no pack file beside the DLL, use the pack carried inside the DLL.
-    let inside = !path.exists() && SELF_PATH.get().is_some();
-    if inside {
-        path = SELF_PATH.get().unwrap().clone();
-    }
-    let loaded = if inside { win::embedded_pack(&path) } else { win::load_pack(&path, cfg.pack_ram) };
+    let loaded = if inside { win::embedded_pack(path) } else { win::load_pack(path, cfg.pack_ram) };
     let data = match loaded {
         Ok(d) => d,
         Err(e) => {
-            logring::text(format!("PACK FAIL {} {e}", path.display()));
+            if inside && e == "no voice pack inside the DLL" {
+                logring::text(format!("PACK {} has no embedded fallback", path.display()));
+            } else {
+                logring::text(format!("PACK FAIL {} {e}", path.display()));
+            }
             return None;
         }
     };
     let p = match Pack::parse(data) {
         Ok(p) => p,
         Err(e) => {
-            logring::text(format!("PACK FAIL {e}"));
+            logring::text(format!("PACK FAIL {} {e}", path.display()));
             return None;
         }
     };
+    if p.ranges.is_empty() || p.lines.is_empty() {
+        logring::text(format!("PACK FAIL {} empty voice pack", path.display()));
+        return None;
+    }
     if !cfg.pack_ram || inside {
         win::prefault(data);
     }
@@ -513,7 +539,7 @@ fn load_pack(cfg: &ini::Cfg) -> Option<Pack> {
     ));
     if cfg.verify_pack_blob {
         if let Err(e) = p.check_blob() {
-            logring::text(format!("PACK FAIL {e}"));
+            logring::text(format!("PACK FAIL {} {e}", path.display()));
             return None;
         }
         logring::text("PACK blob crc ok");
@@ -731,10 +757,18 @@ pub(crate) fn game_dir_for_log() -> (Option<PathBuf>, &'static str) {
     }
 }
 
-/// Whether the host exe imports ntdll!NtReadFile (H2's slot). Without it the voice cannot splice.
-pub(crate) fn host_imports_ntreadfile() -> bool {
-    let host = crate::import_host();
-    host != 0 && win::import_slot(host, "ntdll.dll", "NtReadFile").is_some()
+/// Darner Native runs file I/O in its already loaded runtime DLL. Older builds
+/// use the executable. Leave the input and game image selectors independent.
+pub(crate) fn read_host(runtime: &str) -> Option<usize> {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let native = if runtime == "darner" {
+        unsafe { GetModuleHandleW(win::wide("darner_native.dll").as_ptr()) as usize }
+    } else {
+        0
+    };
+    [native, crate::import_host()].into_iter().find(|&base| {
+        base != 0 && win::import_slot(base, "ntdll.dll", "NtReadFile").is_some()
+    })
 }
 
 /// The runtime settings that change how the game's files are read, when set (empty otherwise).
@@ -871,7 +905,7 @@ fn read_full(f: &std::fs::File, off: u64, buf: &mut [u8]) -> Result<(), String> 
 
 /// Waits for the finder thread, then H1/H4 (slot fill, settle, swap, watchdog). The slot wait
 /// (h1_wait_ms) counts from now: the pack and the checks may have taken a while.
-fn game_and_slots(cfg: &'static ini::Cfg) {
+fn game_and_slots(cfg: &'static ini::Cfg, audio: usize) {
     loop {
         if let Some(&(game, _)) = GAME_FOUND.get() {
             // PRIVATE build: a separate vicki-voice.dll that came in meanwhile wins.
@@ -881,7 +915,7 @@ fn game_and_slots(cfg: &'static ini::Cfg) {
                 crate::log(&format!("vicki voice: {line}"));
                 return;
             }
-            hooks::slot_thread(cfg, game, Instant::now());
+            hooks::slot_thread(cfg, game, Instant::now(), audio);
             return;
         }
         if GAME_SEARCH_DONE.load(Acquire) {
@@ -989,12 +1023,13 @@ mod tests {
     /// parser (incl. the builder-parity checks) on the real pack, the guard, and the full range
     /// check (every range's original CRC) on the real story000.rpf, read-only. Ignored by
     /// default (reads ~550 MB): `cargo test --release --offline real_startup_checks -- --ignored
-    /// --nocapture`; env VV_PACK overrides the pack path.
+    /// --nocapture`. Set VV_PACK and VV_ARCHIVE for a local pack and its archive.
     #[test]
     #[ignore]
     fn real_startup_checks() {
-        let pack = std::env::var("VV_PACK").unwrap_or_else(|_| r"C:\VIctory\research\voice\inject\out\vicki-voice.pack".into());
-        let rpf = std::path::Path::new(r"C:\VIctory\Game files\GTA6.Xbox.v1.0.2.1\pack\story000\story000.rpf");
+        let pack = std::env::var("VV_PACK").expect("set VV_PACK to an absolute path");
+        let archive = std::env::var("VV_ARCHIVE").expect("set VV_ARCHIVE to an absolute path");
+        let rpf = std::path::Path::new(&archive);
         let t0 = std::time::Instant::now();
         let data = crate::voice::win::load_pack(std::path::Path::new(&pack), false).expect("load_pack");
         let p = crate::voice::pack::Pack::parse(data).expect("parse (incl. parity checks)");
@@ -1014,7 +1049,8 @@ mod tests {
     /// size and identity, and one 4 KiB read at offset 0. Skipped when the file is not there.
     #[test]
     fn real_archive_open_read_only() {
-        let p = std::path::Path::new(r"C:\VIctory\Game files\GTA6.Xbox.v1.0.2.1\pack\story000\story000.rpf");
+        let Some(archive) = std::env::var_os("VV_ARCHIVE") else { return };
+        let p = std::path::Path::new(&archive);
         if !p.exists() {
             eprintln!("skipped: story000.rpf not found");
             return;

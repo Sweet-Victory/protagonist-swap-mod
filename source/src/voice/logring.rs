@@ -225,12 +225,14 @@ fn line_of(range: u32) -> String {
     let Some(c) = crate::voice::ctx() else { return "none".into() };
     match c.pack.as_ref() {
         Some(p) if (range as usize) < p.ranges.len() => {
-            let l = &p.lines[p.ranges[range as usize].line as usize];
+            let line = p.ranges[range as usize].line;
+            let l = &p.lines[line as usize];
+            let speaker = p.role(line);
             // Phase 0: a line whose AWC lies in cut_window is a cutscene (scene x channel).
             if matches!(c.cfg.cut_window, Some((lo, hi)) if l.awc_abs >= lo && l.awc_abs < hi) {
-                format!("{:08x} CUTSCENE {:x} ch{} range #{range}", l.line_id, l.awc_abs, l.stream)
+                format!("{:08x} {speaker:?} CUTSCENE {:x} ch{} range #{range}", l.line_id, l.awc_abs, l.stream)
             } else {
-                format!("{:08x}", l.line_id)
+                format!("{:08x} {speaker:?}", l.line_id)
             }
         }
         _ => "none".into(),
@@ -282,7 +284,7 @@ fn format_rec(r: &Rec) -> Option<String> {
         }
         K_XAPU => crate::voice::hooks::format_xapu(r),
         K_DECODER => {
-            let class = ["VICKI", "LUCIA", "AMBIGUOUS"].get(r.sub as usize).copied().unwrap_or("?");
+            let class = ["REPLACEMENT", "ORIGINAL", "AMBIGUOUS"].get(r.sub as usize).copied().unwrap_or("?");
             let id = match crate::voice::ctx().and_then(|c| c.pack.as_ref()) {
                 Some(p) if (r.idx as usize) < p.lines.len() => format!("{:08x}", p.lines[r.idx as usize].line_id),
                 _ => "none".into(),

@@ -115,8 +115,9 @@ const FOOT_H: i32 = 84;
 const PICK_TOP: i32 = HEAD_H + 12 + 36 + 4;
 /// The grid, then the panel of who is chosen (8 px, 64 px), then the keys.
 const PICK_HEIGHT: i32 = PICK_TOP + grid::VIEW_H + 72 + 48;
-/// The tallest the window may get. With both cards open it is 660, the picker 592.
+/// The maximum height of the menu, including any duplicate-copy warning.
 const MOST_HEIGHT: i32 = 720;
+const WINDOW_INSET: i32 = 12;
 /// The warning about another copy of the mod, under the title: up to three lines of 17 px.
 const WARN_LINES: usize = 3;
 const WARN_LINE_H: i32 = 17;
@@ -138,6 +139,7 @@ enum Item {
     Moves(usize),
     Places,
     Mod,
+    CustomVoice,
     /// PRIVATE build: Vicki's own voice on Lucia's lines.
     Voice,
     MenuKey,
@@ -154,11 +156,13 @@ fn under(lead: usize) -> Vec<Item> {
     }
     let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead), Item::Moves(lead)];
     // PRIVATE build: the voice toggle lives in Lucia's card, and only while she plays as Vicki.
-    if lead == 0 && settings::character(0).id == "vicki" {
+    if lead == 0 && settings::character(0).id == "vicki" && crate::voice::vicki_available() {
         list.push(Item::Voice);
     }
     list
 }
+
+const GLOBALS: [Item; 5] = [Item::Places, Item::Mod, Item::CustomVoice, Item::MenuKey, Item::OwnBody];
 
 fn items() -> Vec<Item> {
     let mut list = Vec::new();
@@ -166,8 +170,12 @@ fn items() -> Vec<Item> {
         list.push(Item::Plays(lead));
         list.extend(under(lead));
     }
-    list.extend([Item::Places, Item::Mod, Item::MenuKey, Item::OwnBody]);
+    list.extend(GLOBALS);
     list
+}
+
+fn menu_row_height(fixed: i32, rows: usize) -> i32 {
+    ROW_H.min((MOST_HEIGHT - WINDOW_INSET - fixed) / rows as i32)
 }
 
 /// Where everything of the main screen is: each item's place, each card's, and the height.
@@ -175,6 +183,12 @@ fn layout() -> (Vec<(Item, RECT)>, Vec<RECT>, i32) {
     let (mut places, mut cards) = (Vec::new(), Vec::new());
     let item = |y: i32, h: i32| RECT { left: ITEM_X, top: y, right: ITEM_X + ITEM_W, bottom: y + h };
     let mut y = HEAD_H + 8 + warn_height();
+    // Retain full-size portraits and help text. Tighten only the short rows
+    // when both cards are expanded or the duplicate-copy warning is present.
+    let leads: Vec<_> = (0..settings::LEADS).map(under).collect();
+    let rows = GLOBALS.len() + leads.iter().map(Vec::len).sum::<usize>();
+    let fixed = y + FOOT_H + ROLE_H * leads.len() as i32 + 16 * (leads.len() as i32 + 1);
+    let row_h = menu_row_height(fixed, rows);
     let mut card = |rows: Vec<(Item, i32)>, y: &mut i32| {
         let top = *y;
         *y += 4;
@@ -186,12 +200,12 @@ fn layout() -> (Vec<(Item, RECT)>, Vec<RECT>, i32) {
         cards.push(RECT { left: CARD_X, top, right: CARD_X + CARD_W, bottom: *y });
         *y += 8;
     };
-    for lead in 0..settings::LEADS {
+    for (lead, options) in leads.into_iter().enumerate() {
         let mut rows = vec![(Item::Plays(lead), ROLE_H)];
-        rows.extend(under(lead).into_iter().map(|it| (it, ROW_H)));
+        rows.extend(options.into_iter().map(|it| (it, row_h)));
         card(rows, &mut y);
     }
-    card(vec![(Item::Places, ROW_H), (Item::Mod, ROW_H), (Item::MenuKey, ROW_H), (Item::OwnBody, ROW_H)], &mut y);
+    card(GLOBALS.into_iter().map(|it| (it, row_h)).collect(), &mut y);
     (places, cards, y + FOOT_H)
 }
 
@@ -322,6 +336,7 @@ fn item_text(item: Item) -> (&'static str, String) {
         ),
         Item::Places => ("Swap places", on_off(settings::swap_places())),
         Item::Mod => ("Mod", on_off(!settings::restore())),
+        Item::CustomVoice => ("Use custom voice if available", String::new()),
         Item::Voice => ("Vicki voice", on_off(settings::voice())),
         Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
         Item::OwnBody => ("Own body", on_off(settings::own_body())),
@@ -359,6 +374,16 @@ fn item_help(item: Item) -> String {
         }
         Item::OwnBody => "Characters use their own skeleton: no wardrobe, partner scenes may break; after a load".into(),
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
+        Item::CustomVoice if !crate::voice::separate_files().is_empty() => {
+            format!("Off while a separate voice mod is installed ({})", crate::voice::separate_files().join(", "))
+        }
+        Item::CustomVoice => if settings::restore() {
+            "Turn Mod on to use custom voices for Lucia and Jason."
+        } else if settings::custom_voice() {
+            "Uses each installed voice pack on any model. Reload for buffered lines."
+        } else {
+            "Custom voices are off for both leads. Vicki voice is separate."
+        }.into(),
         // A separate voice mod beside this DLL keeps the built-in voice off, whatever the toggle says.
         Item::Voice => match crate::voice::separate_files() {
             [] => voice_help(settings::voice(), settings::restore(), settings::character(0).id).into(),
@@ -444,6 +469,10 @@ fn change(item: Item, step: i32) {
         Item::OwnBody => {
             settings::set_own_body(!settings::own_body());
             crate::log(&format!("menu: characters' own bodies (very experimental) {}", if settings::own_body() { "ON" } else { "OFF" }));
+        }
+        Item::CustomVoice => {
+            settings::set_custom_voice(!settings::custom_voice());
+            crate::log(&format!("menu: use custom voice {}", if settings::custom_voice() { "ON" } else { "OFF" }));
         }
         Item::Voice => {
             settings::set_voice(!settings::voice());
@@ -800,7 +829,8 @@ impl Draw {
 
     /// A row: its name at the left, with what there is to warn of beside it, and what it is set to
     /// at the right; chosen, with the accent's tick and the steps at either side of the setting.
-    fn row(&self, r: RECT, name: &str, caution: &str, value: &str, here: bool) {
+    fn row(&self, r: RECT, item: Item, caution: &str, here: bool) {
+        let (name, value) = item_text(item);
         if here {
             self.raised(r, 8);
             let mid = (r.top + r.bottom) / 2;
@@ -815,7 +845,23 @@ impl Draw {
         if here {
             right -= self.text(inner, At::Right, "\u{203A}", MUTED, self.normal) + 8;
         }
-        right -= self.text(RECT { right, ..inner }, At::Right, value, TEXT, self.normal);
+        if item == Item::CustomVoice {
+            let checked = settings::custom_voice();
+            let top = (r.top + r.bottom) / 2 - 8;
+            let box_rect = RECT { left: right - 16, top, right, bottom: top + 16 };
+            self.round(box_rect, 4, if checked { ACCENT } else { CARD }, (!checked).then_some(SECOND));
+            if checked {
+                // Pixel strokes keep the check legible without a symbol font.
+                for dx in 0..10 {
+                    let x = box_rect.left + 3 + dx;
+                    let y = top + 10 - (dx - 3).abs();
+                    self.fill(RECT { left: x, top: y, right: x + 2, bottom: y + 2 }, TEXT);
+                }
+            }
+            right = box_rect.left;
+        } else {
+            right -= self.text(RECT { right, ..inner }, At::Right, &value, TEXT, self.normal);
+        }
         if here {
             self.text(RECT { right: right - 8, ..inner }, At::Right, "\u{2039}", MUTED, self.normal);
         }
@@ -862,7 +908,6 @@ impl Draw {
         let at = ROW.load(Relaxed).min(places.len() - 1);
         for (n, (item, r)) in places.iter().enumerate() {
             let here = n == at;
-            let (name, value) = item_text(*item);
             let Item::Plays(lead) = *item else {
                 // 3.1.1: a file that said F5 (the old default) is read as Page Up; said here until
                 // the menu is first closed.
@@ -871,9 +916,10 @@ impl Draw {
                     Item::MenuKey if settings::menu_key_notice() => "was F5",
                     _ => "",
                 };
-                self.row(*r, name, caution, &value, here);
+                self.row(*r, *item, caution, here);
                 continue;
             };
+            let (name, value) = item_text(*item);
             if here {
                 self.raised(*r, 8);
             }
@@ -917,6 +963,8 @@ impl Draw {
         if let Item::Plays(_) = places[at].0 {
             let x = self.hint(x, y, &["\u{2190}\u{2192}"], "Main cast");
             self.hint(x, y, &[if pad { "A" } else { "Enter" }], "All characters");
+        } else if places[at].0 == Item::CustomVoice {
+            self.hint(x, y, &[if pad { "A" } else { "Enter" }], "Toggle");
         } else {
             self.hint(x, y, &["\u{2190}\u{2192}"], "Change");
         }
@@ -1412,7 +1460,7 @@ pub fn run() {
         let want = OPEN.load(Relaxed) && front;
         if want {
             let game = game_window();
-            let mut p = POINT { x: 12, y: 12 };
+            let mut p = POINT { x: WINDOW_INSET, y: WINDOW_INSET };
             if !game.is_null() {
                 unsafe { ClientToScreen(game, &mut p) };
             }
@@ -1447,6 +1495,16 @@ mod tests;
 #[cfg(test)]
 mod private_tests {
     use super::*;
+
+    #[test]
+    fn custom_voice_is_a_single_global_checkbox() {
+        let menu = items();
+        let (rows, _, height) = layout();
+        assert!(WINDOW_INSET + height <= MOST_HEIGHT);
+        assert!(menu.iter().copied().eq(rows.iter().map(|(item, _)| *item)));
+        assert_eq!(menu.iter().filter(|&&item| item == Item::CustomVoice).count(), 1);
+        assert_eq!(item_text(Item::CustomVoice).0, "Use custom voice if available");
+    }
 
     #[test]
     fn voice_help_lines() {

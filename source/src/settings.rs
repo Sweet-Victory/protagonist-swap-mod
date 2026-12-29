@@ -396,8 +396,20 @@ static SWAPPED: [AtomicBool; LEADS] = [AtomicBool::new(false), AtomicBool::new(f
 /// on unless the file or the menu says off. It splices only while Lucia plays as Vicki with the
 /// mod on ([`voice_gate`]).
 static VOICE: AtomicBool = AtomicBool::new(true);
-/// The gate as last logged: 0 off, 1 on, 2 not yet worked out.
-static VOICE_LOGGED: AtomicU8 = AtomicU8::new(2);
+/// Shared by the two custom packs. Existing INIs opt in by default.
+static CUSTOM_VOICE: AtomicBool = AtomicBool::new(true);
+
+pub fn custom_voice() -> bool {
+    CUSTOM_VOICE.load(Relaxed)
+}
+
+pub fn set_custom_voice(on: bool) {
+    let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    CUSTOM_VOICE.store(on, Relaxed);
+    save();
+}
+/// Last logged mask, or 255 before the first update.
+static VOICE_LOGGED: AtomicU8 = AtomicU8::new(u8::MAX);
 /// Held while the file is read or written, so that a read never puts back what the menu has
 /// just changed.
 static FILE: Mutex<()> = Mutex::new(());
@@ -414,10 +426,19 @@ static SWAP_ACTIVE: AtomicBool = AtomicBool::new(false);
 /// means the hooks are not in yet.
 static SWAP_FAILED: AtomicBool = AtomicBool::new(false);
 
-/// The voice's gate: the swap's hooks in, vicki_voice on, the mod on (`mod_off` is [`restore`])
-/// and Lucia playing as Vicki. Off, every read passes through untouched.
+/// Vicki fallback only. Requires the swap's hooks, vicki_voice on, the mod on (`mod_off` is [`restore`])
+/// and Lucia playing as Vicki. Neither custom speaker depends on this toggle.
 pub fn voice_gate(swap_active: bool, voice_on: bool, mod_off: bool, lucia: &str) -> bool {
     swap_active && voice_on && !mod_off && lucia == "vicki"
+}
+
+fn voice_mask(swap_active: bool, custom_on: bool, voice_on: bool, mod_off: bool, lucia: &str) -> u8 {
+    if !swap_active || mod_off {
+        return 0;
+    }
+    let fallback = voice_gate(swap_active, voice_on, mod_off, lucia);
+    let custom = if custom_on { crate::voice::CUSTOM } else { 0 };
+    custom | if fallback { crate::voice::VICKI } else { 0 }
 }
 
 /// Works the gate out from the current settings, hands it to the voice's hooks (one atomic,
@@ -425,12 +446,13 @@ pub fn voice_gate(swap_active: bool, voice_on: bool, mod_off: bool, lucia: &str)
 /// read of the file and every change from the menu.
 fn update_voice_gate() {
     let swap = SWAP_ACTIVE.load(Relaxed);
-    let on = voice_gate(swap, voice(), restore(), character(0).id);
-    crate::voice::GATE.store(on, Relaxed);
-    if VOICE_LOGGED.swap(on as u8, Relaxed) != on as u8 {
+    let mask = voice_mask(swap, custom_voice(), voice(), restore(), character(0).id);
+    crate::voice::GATE.store(mask, Relaxed);
+    if VOICE_LOGGED.swap(mask, Relaxed) != mask {
         let line = format!(
-            "vicki voice gate {}: swap hooks {}, vicki_voice {}, mod {}, Lucia as {}",
-            if on { "ON (Vicki's voice on Lucia's lines)" } else { "OFF (reads pass through untouched)" },
+            "voice gate custom={} Vicki fallback={} | swap hooks {}, vicki_voice {}, mod {}, Lucia as {}",
+            mask & crate::voice::CUSTOM != 0,
+            mask & crate::voice::VICKI != 0,
             if swap {
                 "in"
             } else if SWAP_FAILED.load(Relaxed) {
@@ -443,7 +465,7 @@ fn update_voice_gate() {
             character(0).id
         );
         crate::log(&line);
-        crate::voice::logring::text(format!("GATE {}", line.trim_start_matches("vicki voice gate ")));
+        crate::voice::logring::text(format!("GATE {}", line.trim_start_matches("voice gate ")));
     }
 }
 
@@ -488,7 +510,8 @@ const HEAD: &str = "\
 ; The Protagonist Swap mod (standalone DLL). Read again while the game runs.
 ; The menu key in the game (menu_key below, Page Up by default) opens the menu, where all of these are set; its changes are written here.
 ; mod: on, or off (both leads as the game has them).
-; vicki_voice: on (the default) or off: Vicki's own voice on Lucia's lines, only while Lucia plays as Vicki; lines already loaded may keep the old voice until a load.
+; use_custom_voice controls both protagonist packs on any model. Defaults to on.
+; vicki_voice: on (the default) or off: Vicki fallback only when Lucia plays as Vicki without fem-protag-voice.pack.
 ; lucia: lucia (herself), or a character's id as the menu's picker lists them (vicki, mandy, baelux, roxy, raul, mia, kat, ...).   lucia_look: that character's outfit, from 0.
 ; wardrobe: off (always the look above) or on (the game's wardrobe, barber and shops on Lucia).
 ; jason_wardrobe: off or on, the same for Jason.
@@ -513,8 +536,9 @@ pub fn file() -> Option<PathBuf> {
 fn text_now() -> String {
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nvicki_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\nmenu_key_migrated = yes\r\ncharacters_own_body = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\n",
+        "{head}mod = {}\r\nuse_custom_voice = {}\r\nvicki_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nmenu_key = {}\r\nmenu_key_migrated = yes\r\ncharacters_own_body = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\n",
         if restore() { "off" } else { "on" },
+        if custom_voice() { "on" } else { "off" },
         if voice() { "on" } else { "off" },
         character(0).id,
         look(0),
@@ -541,8 +565,9 @@ fn text_now() -> String {
 
 fn summary() -> String {
     format!(
-        "settings: mod {}, vicki voice {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}, own body {}, instant wardrobe {}, wardrobe profiles {}, profile dress {}",
+        "settings: mod {}, custom voice {}, vicki voice {}, Lucia as {} look {}, wardrobe {:?}, Jason as {} look {}, wardrobe {:?}, swap places {}, own body {}, instant wardrobe {}, wardrobe profiles {}, profile dress {}",
         if restore() { "OFF" } else { "ON" },
+        if custom_voice() { "ON" } else { "OFF" },
         if voice() { "ON" } else { "OFF" },
         character(0).name,
         look(0),
@@ -638,6 +663,7 @@ fn apply(text: &str) -> bool {
         let named = |lead: usize| roster(lead).iter().position(|c| c.id == v);
         match k.as_str() {
             "mod" => RESTORE.store(matches!(v.as_str(), "off" | "0"), Relaxed),
+            "use_custom_voice" => CUSTOM_VOICE.store(!matches!(v.as_str(), "off" | "0" | "false" | "no"), Relaxed),
             "vicki_voice" => VOICE.store(!matches!(v.as_str(), "off" | "0"), Relaxed),
             "wardrobe" | "lucia_wardrobe" => WARDROBE[0].store(
                 match v.as_str() {
@@ -811,7 +837,7 @@ pub fn set_swap_active() {
 pub fn set_swap_failed() {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     SWAP_FAILED.store(true, Relaxed);
-    VOICE_LOGGED.store(2, Relaxed);
+    VOICE_LOGGED.store(u8::MAX, Relaxed);
     update_voice_gate();
 }
 
@@ -954,7 +980,38 @@ mod tests {
         assert_eq!(decode(b""), "");
     }
 
-    /// PRIVATE build: the voice splices only with the swap's hooks in, vicki_voice on, the mod on
+    #[test]
+    fn custom_voice_ini_round_trip() {
+        let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let original = custom_voice();
+        apply("use_custom_voice = off");
+        let text = text_now();
+        assert_eq!(text.matches("use_custom_voice = ").count(), 1);
+        assert!(text.contains("\r\nuse_custom_voice = off\r\n"));
+        apply("USE_CUSTOM_VOICE = On  ; both roles");
+        assert!(custom_voice());
+        apply(&text);
+        assert!(!custom_voice());
+        CUSTOM_VOICE.store(original, Relaxed);
+    }
+
+    #[test]
+    fn custom_voice_rules() {
+        use crate::voice::{CUSTOM, VICKI};
+        for id in ["lucia", "vicki", "mandy", "jason", "other"] {
+            for toggle in [true, false] {
+                let fallback = if toggle && id == "vicki" { VICKI } else { 0 };
+                for custom in [true, false] {
+                    assert_eq!(voice_mask(false, custom, toggle, false, id), 0);
+                    assert_eq!(voice_mask(true, custom, toggle, true, id), 0);
+                    let packs = if custom { CUSTOM } else { 0 };
+                    assert_eq!(voice_mask(true, custom, toggle, false, id), packs | fallback);
+                }
+            }
+        }
+    }
+
+    /// The fallback splices only with the swap's hooks in, vicki_voice on, the mod on
     /// and Lucia as Vicki.
     #[test]
     fn voice_gate_rules() {
@@ -977,6 +1034,7 @@ mod tests {
     /// (on by default, off|0 is off, anything else on; a file without the key leaves it be).
     #[test]
     fn vicki_voice_ini_round_trip() {
+        let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
         assert!(HEAD.contains("; vicki_voice: on (the default) or off: "));
         apply("vicki_voice = off");
         assert!(!voice());

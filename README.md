@@ -51,7 +51,15 @@ The list is in groups:
 
 Each character comes with their own outfits, from 9 for Mandy to 45 for Cal and Raul.
 
+## Custom voices
+
+Put a verified `fem-protag-voice.pack` for Lucia or `male-protag-voice.pack` for Jason beside the mod file while the game is closed. You can use either or both. Each voice follows the original speaker across all appearances, including their own. Unlisted lines keep their original audio.
+
+Open **Page Up** and toggle **Use custom voice if available** to switch both packs on or off. It starts checked. Reload the scene if a line was already buffered. See [setting up and testing a pack](source/docs/CUSTOM-VOICES.md) for the file format, fallback rules and troubleshooting.
+
 ## Vicki's voice
+
+The following option applies when `fem-protag-voice.pack` is absent. If you have that file installed, move it out of the mods folder and restart to restore the Vicki option. Jason's custom pack can stay installed.
 
 While Lucia plays as Vicki, Lucia's lines are spoken in **Vicki's voice**, in gameplay and in the cutscenes (211 scenes). It is built into the mod file, which is why the file is about 800 MB. Turn it on or off with **Vicki voice** in Lucia's card in the menu. Lucia's grunts and breaths are not in Vicki's voice yet, and some cutscene lines are still in Lucia's voice.
 
@@ -120,7 +128,8 @@ Lucia and Jason each have a card. Up/Down choose a row, Left/Right change it, Pa
 - **Lucia plays as** / **Jason plays as**: the character, or Herself / Himself. **Enter** (or A) opens the grid of everyone, with the game's own portraits for the main characters and initials for the rest.
 - **Outfit**: that character's own outfit, from 0. Vicki has one more after her last, **Base skin**.
 - **Wardrobe**: **On**, clothes from the game's wardrobe and shops go on the character; **Off**, the character stays in the outfit above.
-- **Vicki voice** (Lucia's card, when she plays as Vicki): On or Off.
+- **Vicki voice** appears on Lucia's card when she plays as Vicki and the fallback voice is available.
+- **Use custom voice if available** controls both custom packs independently of the models and the Vicki option.
 - **Body**, **Moves**, **Swap places**, **Mod** and **Menu key**.
 
 Your choices are kept in `protagonist-swap.ini` next to the mod file.

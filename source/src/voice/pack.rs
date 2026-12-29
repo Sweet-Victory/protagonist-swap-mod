@@ -203,7 +203,7 @@ impl Pack {
             if g.len == 0 || g.len > 65536 {
                 return Err(format!("guard #{k} len {}", g.len));
             }
-            if g.abs + g.len as u64 > archive_size {
+            if g.abs.checked_add(g.len as u64).is_none_or(|end| end > archive_size) {
                 return Err(format!("guard #{k} past archive_size"));
             }
             if k > 0 && guards[k - 1].abs > g.abs {
@@ -226,7 +226,7 @@ impl Pack {
             if r.len == 0 {
                 return Err(format!("range #{k} len 0"));
             }
-            if r.end() > archive_size {
+            if r.abs.checked_add(r.len as u64).is_none_or(|end| end > archive_size) {
                 return Err(format!("range #{k} past archive_size"));
             }
             if r.data_off16 as u64 * 16 + r.len as u64 > blob_size {
@@ -491,6 +491,17 @@ mod tests {
         assert!(p.probe_len_known(20) && p.probe_len_known(30) && !p.probe_len_known(21));
         assert_eq!(p.probes_for(7).len(), 1);
         assert_eq!(p.probes_for(6).len(), 0);
+    }
+
+    #[test]
+    fn refuses_wrapping_archive_offsets() {
+        for offset in [0x28, 0x30] {
+            let mut f = sample();
+            let start = u64_at(&f, offset) as usize;
+            f[start..start + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            refresh_crcs(&mut f);
+            assert!(Pack::parse(leak(f)).err().unwrap().contains("past archive_size"));
+        }
     }
 
     #[test]

@@ -78,9 +78,14 @@ fn who_has_no_outfits_is_remembered() {
 #[test]
 fn the_whole_menu_fits() {
     assert!(layout().2 <= MOST_HEIGHT && PICK_HEIGHT <= MOST_HEIGHT);
-    // With both leads as someone, which is the tallest it gets: 12 px from the top of a 720p screen.
-    let tallest = HEAD_H + 8 + 2 * (8 + ROLE_H + 3 * ROW_H + 8) + (8 + 4 * ROW_H + 8) + FOOT_H;
-    assert!(12 + tallest <= 720, "{tallest}");
+    // Two fully expanded cards, including the conditional Vicki row.
+    let rows = GLOBALS.len() + 4 + 3;
+    for warning in [0, WARN_LINES as i32 * WARN_LINE_H + 8] {
+        let fixed = HEAD_H + 8 + warning + 2 * ROLE_H + 3 * 16 + FOOT_H;
+        let h = menu_row_height(fixed, rows);
+        assert!(h >= 24);
+        assert!(WINDOW_INSET + fixed + rows as i32 * h <= MOST_HEIGHT);
+    }
 }
 
 /// The menu as it is now, as a PNG.
