@@ -713,6 +713,26 @@ unsafe extern "system" fn tequila_readfile(h: HANDLE, buf: *mut u8, len: u32, nr
     let real: ReadFileFn = std::mem::transmute(REAL_H5.load(Acquire));
     let result = real(h, buf, len, nread, ov);
     let error = GetLastError();
+    // Tequila Native may complete ReadFile synchronously with an explicit OVERLAPPED offset.
+    if result != 0 && !ov.is_null() && !buf.is_null() && !nread.is_null() && crate::voice::gate_on() {
+        let got = (*nread as u64).min(len as u64);
+        if got > 0 {
+            if let Some(ctx) = crate::voice::ctx() {
+                if let Some(pack) = ctx.pack.as_ref() {
+                    let at = (*ov).Anonymous.Anonymous;
+                    let off = ((at.OffsetHigh as u64) << 32) | at.Offset as u64;
+                    if splice::first_overlap(&pack.ranges, pack.last_end, off, got).is_some() {
+                        if let Ok(id) = win::file_id(h) {
+                            if Some(id) == ctx.story_id {
+                                stats::H1.calls.fetch_add(1, Relaxed);
+                                finish(ctx, 1, &stats::H1, h, buf, len as u64, off, got, Some(Ok(id)), false, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if !ov.is_null() && result == 0 && error == ERROR_IO_PENDING && crate::voice::gate_on() {
         if crate::voice::ctx().is_some() {
             let at = (*ov).Anonymous.Anonymous;
@@ -973,6 +993,8 @@ pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: 
         return;
     };
     let in_vodka = |v: usize| v >= vlo && v < vhi;
+    let tequila = crate::host_kind(&crate::module_path(std::ptr::null_mut())) == Some("tequila");
+    let slot_ok = |v: usize, ours: usize, hook: usize| if tequila && hook == 0 { v != 0 && v != ours } else { in_vodka(v) };
     let mut list: Vec<Watched> = Vec::new();
     for (enabled, name, hook, rva, ours, real, first) in [
         (cfg.hook_h1, "H1 ReadFile", 0usize, H1_SLOT_RVA, h1 as *const () as usize, &REAL_H1, &REAL_H1_FIRST),
@@ -993,7 +1015,7 @@ pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: 
         let mut filled = false;
         loop {
             last = read_slot(w.slot).unwrap_or(0);
-            if in_vodka(last) {
+            if slot_ok(last, w.ours, w.hook) {
                 filled = true;
                 break;
             }
@@ -1010,7 +1032,7 @@ pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: 
         // 2. VODKA's title hooks go in after the slot is filled.
         std::thread::sleep(Duration::from_millis(cfg.h1_settle_ms));
         let v = read_slot(w.slot).unwrap_or(0);
-        if !in_vodka(v) {
+        if !slot_ok(v, w.ours, w.hook) {
             logring::text(format!("HOOK {short} REFUSED slot 0x{:x} value 0x{v:x} points into {}, not the host exe", w.slot, self_ref(v)));
             continue;
         }
@@ -1052,7 +1074,7 @@ pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: 
                 w.active = false;
                 continue;
             }
-            if !in_vodka(v) {
+            if !slot_ok(v, w.ours, w.hook) {
                 // Written once per new value, not every check.
                 if v != w.last_bad {
                     w.last_bad = v;
