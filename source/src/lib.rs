@@ -68,7 +68,7 @@ pub(crate) const VERSION: &str = "3.1.1";
 /// The hosts the built-in voice starts on. The installer (install.ps1) looks for this exact text
 /// in the DLL's bytes before it installs on a host other than VODKA; it is written into the
 /// voice's start line below, so it stays in the binary.
-const VOICE_HOSTS: &str = "vicki voice hosts: vodka larp darner hustler";
+const VOICE_HOSTS: &str = "vicki voice hosts: vodka larp darner hustler tequila";
 
 /// The runtime this DLL runs in, by the host exe's file name: `vodka.exe`, `larp*.exe` (CNF /
 /// LarpCity, larp-more-better incl. larp-znver5 / larp-alderlake) or `darner*.exe`.
@@ -76,6 +76,8 @@ fn host_kind(host: &std::path::Path) -> Option<&'static str> {
     let name = host.file_name()?.to_string_lossy().to_ascii_lowercase();
     if !name.ends_with(".exe") {
         None
+    } else if name == "tequila.exe" {
+        Some("tequila")
     } else if name == "vodka.exe" {
         Some("vodka")
     } else if name.starts_with("larp") {
@@ -95,6 +97,9 @@ fn host_kind(host: &std::path::Path) -> Option<&'static str> {
 /// imports NtReadFile, GetAsyncKeyState, XInputGetState and GetRawInputData as those hosts do.
 pub(crate) fn import_host() -> usize {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    if host_kind(&module_path(std::ptr::null_mut())) == Some("tequila") {
+        return tequila_native();
+    }
     let name: Vec<u16> = "hustler_game.dll\0".encode_utf16().collect();
     let hustler = unsafe { GetModuleHandleW(name.as_ptr()) } as usize;
     if hustler != 0 {
@@ -102,6 +107,13 @@ pub(crate) fn import_host() -> usize {
     } else {
         unsafe { GetModuleHandleW(std::ptr::null()) as usize }
     }
+}
+
+/// Native Tequila runtime module (zero if absent).
+pub(crate) fn tequila_native() -> usize {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let name: Vec<u16> = "tequila_native.dll\0".encode_utf16().collect();
+    unsafe { GetModuleHandleW(name.as_ptr()) as usize }
 }
 
 /// The game this is for: game_scarlett_master.exe of the Xbox version 1.0.2.1, by its PE header.

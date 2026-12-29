@@ -704,6 +704,104 @@ unsafe extern "system" fn h6(h: HANDLE, ov: *const OVERLAPPED, n: *mut u32, wait
     r
 }
 
+// Tequila-only completion path. This is opt-in and does not affect Hustler.
+static TEQ_REAL_GOR: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static TEQ_PENDING_SLOT: Cell<[usize; 5]> = const { Cell::new([0; 5]) };
+}
+unsafe extern "system" fn tequila_readfile(h: HANDLE, buf: *mut u8, len: u32, nread: *mut u32, ov: *mut OVERLAPPED) -> BOOL {
+    let real: ReadFileFn = std::mem::transmute(REAL_H5.load(Acquire));
+    let result = real(h, buf, len, nread, ov);
+    let error = GetLastError();
+    // Tequila Native may complete ReadFile synchronously with an explicit OVERLAPPED offset.
+    if result != 0 && !ov.is_null() && !buf.is_null() && !nread.is_null() && crate::voice::gate_on() {
+        let got = (*nread as u64).min(len as u64);
+        if got > 0 {
+            if let Some(ctx) = crate::voice::ctx() {
+                if let Some(pack) = ctx.pack.as_ref() {
+                    let at = (*ov).Anonymous.Anonymous;
+                    let off = ((at.OffsetHigh as u64) << 32) | at.Offset as u64;
+                    if splice::first_overlap(&pack.ranges, pack.last_end, off, got).is_some() {
+                        if let Ok(id) = win::file_id(h) {
+                            if Some(id) == ctx.story_id {
+                                stats::H1.calls.fetch_add(1, Relaxed);
+                                finish(ctx, 1, &stats::H1, h, buf, len as u64, off, got, Some(Ok(id)), false, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !ov.is_null() && result == 0 && error == ERROR_IO_PENDING && crate::voice::gate_on() {
+        if crate::voice::ctx().is_some() {
+            let at = (*ov).Anonymous.Anonymous;
+            let off = ((at.OffsetHigh as u64) << 32) | at.Offset as u64;
+            TEQ_PENDING_SLOT.with(|c| c.set([h as usize, buf as usize, len as usize, ov as usize, off as usize]));
+        }
+    }
+    SetLastError(error);
+    result
+}
+unsafe extern "system" fn tequila_complete(h: HANDLE, ov: *const OVERLAPPED, n: *mut u32, wait: BOOL) -> BOOL {
+    let real: GetOverlappedResultFn = std::mem::transmute(TEQ_REAL_GOR.load(Acquire));
+    let result = real(h, ov, n, wait);
+    let error = GetLastError();
+    if result != 0 && !n.is_null() {
+        let p = TEQ_PENDING_SLOT.with(|c| c.get());
+        if p[0] != 0 && p[0] == h as usize && p[3] == ov as usize {
+            TEQ_PENDING_SLOT.with(|c| c.set([0; 5]));
+            let got = (*n as u64).min(p[2] as u64);
+            if got > 0 && p[1] != 0 && crate::voice::gate_on() {
+                if let Some(ctx) = crate::voice::ctx() {
+                    if let Some(pack) = ctx.pack.as_ref() {
+                        if splice::first_overlap(&pack.ranges, pack.last_end, p[4] as u64, got).is_some() {
+                            if let Ok(id) = win::file_id(h) {
+                                if Some(id) == ctx.story_id {
+                                    stats::H1.calls.fetch_add(1, Relaxed);
+                                    finish(ctx, 1, &stats::H1, h, p[1] as *mut u8,
+                                        p[2] as u64, p[4] as u64, got, Some(Ok(id)), false, false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SetLastError(error);
+    result
+}
+pub fn install_tequila_reads() -> bool {
+    if crate::host_kind(&crate::module_path(std::ptr::null_mut())) != Some("darner") && std::env::var("TEQUILA_EXPERIMENTAL_READ_HOOKS").ok().as_deref() != Some("1") { return false; }
+    if !matches!(crate::host_kind(&crate::module_path(std::ptr::null_mut())), Some("tequila") | Some("darner")) { return false; }
+    // DARNER_NATIVE_READ_COMPLETION_TEST: reuse completion-safe hooks on Darner.
+let base = if crate::host_kind(&crate::module_path(std::ptr::null_mut())) == Some("darner") {
+    let name: Vec<u16> = "darner_native.dll\0".encode_utf16().collect();
+    (unsafe { GetModuleHandleW(name.as_ptr()) }) as usize
+} else {
+    crate::tequila_native()
+};
+    if base == 0 { return false; }
+    let Some(read_slot_addr) = win::import_slot(base, "kernel32.dll", "ReadFile") else { return false; };
+    let Some(wait_slot_addr) = win::import_slot(base, "kernel32.dll", "GetOverlappedResult") else { return false; };
+    let Some(read_before) = read_slot(read_slot_addr) else { return false; };
+    let Some(wait_before) = read_slot(wait_slot_addr) else { return false; };
+    if read_before == 0 || wait_before == 0 { return false; }
+    REAL_H5.store(read_before, SeqCst);
+    TEQ_REAL_GOR.store(wait_before, SeqCst);
+    // TEQUILA_PR_SAFETY_V2: install completion first, so no ReadFile can be
+    // intercepted before the completion hook is available.
+    let wait_ok = unsafe { swap_slot(wait_slot_addr, wait_before, tequila_complete as *const () as usize) };
+    if !wait_ok {
+        logring::text("HOOK Tequila completion install failed; ReadFile left untouched");
+        return false;
+    }
+    let read_ok = unsafe { swap_slot(read_slot_addr, read_before, tequila_readfile as *const () as usize) };
+    logring::text(format!("HOOK Tequila ReadFile={} completion={}", read_ok, wait_ok));
+    read_ok
+}
+
 /// Under Hustler (hustler_game.dll loaded): H5 and H6 in hustler_game.dll's imports. Returns
 /// false where there is no Hustler, so the caller goes on as on the other hosts.
 pub fn install_hustler_reads() -> bool {
@@ -901,6 +999,8 @@ pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: 
         return;
     };
     let in_vodka = |v: usize| v >= vlo && v < vhi;
+    let tequila = matches!(crate::host_kind(&crate::module_path(std::ptr::null_mut())), Some("tequila") | Some("darner"));
+    let slot_ok = |v: usize, ours: usize, hook: usize| if tequila && hook == 0 { v != 0 && v != ours } else { in_vodka(v) };
     let mut list: Vec<Watched> = Vec::new();
     for (enabled, name, hook, rva, ours, real, first) in [
         (cfg.hook_h1, "H1 ReadFile", 0usize, H1_SLOT_RVA, h1 as *const () as usize, &REAL_H1, &REAL_H1_FIRST),
@@ -921,7 +1021,7 @@ pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: 
         let mut filled = false;
         loop {
             last = read_slot(w.slot).unwrap_or(0);
-            if in_vodka(last) {
+            if slot_ok(last, w.ours, w.hook) {
                 filled = true;
                 break;
             }
@@ -938,7 +1038,7 @@ pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: 
         // 2. VODKA's title hooks go in after the slot is filled.
         std::thread::sleep(Duration::from_millis(cfg.h1_settle_ms));
         let v = read_slot(w.slot).unwrap_or(0);
-        if !in_vodka(v) {
+        if !slot_ok(v, w.ours, w.hook) {
             logring::text(format!("HOOK {short} REFUSED slot 0x{:x} value 0x{v:x} points into {}, not the host exe", w.slot, self_ref(v)));
             continue;
         }
@@ -980,7 +1080,7 @@ pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: 
                 w.active = false;
                 continue;
             }
-            if !in_vodka(v) {
+            if !slot_ok(v, w.ours, w.hook) {
                 // Written once per new value, not every check.
                 if v != w.last_bad {
                     w.last_bad = v;
