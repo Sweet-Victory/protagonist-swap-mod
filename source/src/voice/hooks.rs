@@ -773,9 +773,15 @@ unsafe extern "system" fn tequila_complete(h: HANDLE, ov: *const OVERLAPPED, n: 
     result
 }
 pub fn install_tequila_reads() -> bool {
-    if std::env::var("TEQUILA_EXPERIMENTAL_READ_HOOKS").ok().as_deref() != Some("1") { return false; }
-    if crate::host_kind(&crate::module_path(std::ptr::null_mut())) != Some("tequila") { return false; }
-    let base = crate::tequila_native();
+    if crate::host_kind(&crate::module_path(std::ptr::null_mut())) != Some("darner") && std::env::var("TEQUILA_EXPERIMENTAL_READ_HOOKS").ok().as_deref() != Some("1") { return false; }
+    if !matches!(crate::host_kind(&crate::module_path(std::ptr::null_mut())), Some("tequila") | Some("darner")) { return false; }
+    // DARNER_NATIVE_READ_COMPLETION_TEST: reuse completion-safe hooks on Darner.
+let base = if crate::host_kind(&crate::module_path(std::ptr::null_mut())) == Some("darner") {
+    let name: Vec<u16> = "darner_native.dll\0".encode_utf16().collect();
+    (unsafe { GetModuleHandleW(name.as_ptr()) }) as usize
+} else {
+    crate::tequila_native()
+};
     if base == 0 { return false; }
     let Some(read_slot_addr) = win::import_slot(base, "kernel32.dll", "ReadFile") else { return false; };
     let Some(wait_slot_addr) = win::import_slot(base, "kernel32.dll", "GetOverlappedResult") else { return false; };
@@ -993,7 +999,7 @@ pub fn slot_thread(cfg: &'static crate::voice::ini::Cfg, game: usize, found_at: 
         return;
     };
     let in_vodka = |v: usize| v >= vlo && v < vhi;
-    let tequila = crate::host_kind(&crate::module_path(std::ptr::null_mut())) == Some("tequila");
+    let tequila = matches!(crate::host_kind(&crate::module_path(std::ptr::null_mut())), Some("tequila") | Some("darner"));
     let slot_ok = |v: usize, ours: usize, hook: usize| if tequila && hook == 0 { v != 0 && v != ours } else { in_vodka(v) };
     let mut list: Vec<Watched> = Vec::new();
     for (enabled, name, hook, rva, ours, real, first) in [
