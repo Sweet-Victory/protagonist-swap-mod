@@ -1,7 +1,5 @@
-// buildpack.cs - builds vicki-voice.pack (VVPK v1.0, see ..\PACK-FORMAT.md) from the converted Lucia-as-Vicki WAVs,
-// and verifies a built pack offline. Personal research tool, 2026-12-13.
-// Read-only on the game: story000.rpf is opened with FileAccess.Read + FileShare.ReadWrite only.
-// Writes only: the pack (.tmp then rename), the report TSV, the builder log, and temp files under buildpack\tmp.
+// Build or verify one VVPK v1.0 pack from converted dialogue and a supplied index.
+// Archive inputs are read-only. See README.md for the two speaker profiles.
 // C# 5 (csc from .NET Framework 4.x). Build: build.ps1
 using System;
 using System.IO;
@@ -13,17 +11,13 @@ using System.Diagnostics;
 using System.Collections.Generic;
 using System.Collections.Concurrent;
 using System.Globalization;
+using Microsoft.VisualBasic.FileIO;
 
 static class C {
-  public const string Rpf = @"C:\VIctory\Game files\GTA6.Xbox.v1.0.2.1\pack\story000\story000.rpf";
-  public const string Ff = @"C:\VIctory\tools\downloads\ffmpeg\x\ffmpeg-9.1-essentials_build\bin\ffmpeg.exe";
-  public const string Tsv = @"C:\VIctory\research\voice\lines-lucia.tsv";
-  public const string AwcCsv = @"C:\VIctory\research\voice\awc-story000.csv";
-  public const string Wavs = @"C:\VIctory\research\voice\dataset\lucia-as-vicki";
-  public const string Tmp = @"C:\VIctory\research\voice\inject\buildpack\tmp";
+  public static string Rpf, Ff, Tsv, AwcCsv, Wavs, Tmp, Speaker;
   public const float PeakCap = 0.79f;
   public const int Shift = 120;
-  // suspect conversions (review 2 finding 3): a line needing more gain than this stays Lucia
+  // suspect conversions (review 2 finding 3): a line needing more gain than this stays original
   public const double MaxGainDb = 10.0;
   // ... or more than SoftGainDb of gain together with a peak cut deeper than MaxCutDb
   public const double SoftGainDb = 6.0, MaxCutDb = -6.0;
@@ -96,8 +90,29 @@ static class Awc {
 
 // ---------------- audio helpers ----------------
 static class Au {
-  public static float[] ReadRawF32(string path) { var b = File.ReadAllBytes(path); var x = new float[b.Length / 4]; Buffer.BlockCopy(b, 0, x, 0, x.Length * 4); return x; }
+  public static float[] ReadRawF32(string path) {
+    var b = File.ReadAllBytes(path);
+    if (b.Length % 4 != 0) throw new InvalidDataException("truncated float audio");
+    var x = new float[b.Length / 4]; Buffer.BlockCopy(b, 0, x, 0, b.Length);
+    for (int i = 0; i < x.Length; i++)
+      if (float.IsNaN(x[i]) || float.IsInfinity(x[i])) throw new InvalidDataException("non-finite sample at " + i);
+    return x;
+  }
   public static void WriteRawF32(string path, float[] x) { var b = new byte[x.Length * 4]; Buffer.BlockCopy(x, 0, b, 0, b.Length); File.WriteAllBytes(path, b); }
+  // Archive verification already decoded the packed replacement as 48 kHz mono.
+  // Quantize that exact signal once for standard PCM playback, without normalizing it.
+  public static void WriteListeningWav(string path, float[] samples) {
+    int bytes = checked(samples.Length * 2);
+    using (var w = new BinaryWriter(new FileStream(path, FileMode.CreateNew, FileAccess.Write))) {
+      w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write(checked(36 + bytes));
+      w.Write(Encoding.ASCII.GetBytes("WAVEfmt ")); w.Write(16);
+      w.Write((ushort)1); w.Write((ushort)1); w.Write(48000); w.Write(96000);
+      w.Write((ushort)2); w.Write((ushort)16);
+      w.Write(Encoding.ASCII.GetBytes("data")); w.Write(bytes);
+      foreach (float x in samples) w.Write((short)Math.Round(Math.Min(32767, Math.Max(-32768, x * 32768.0))));
+    }
+  }
+
   static readonly uint[] OT = MakeOT();
   static uint[] MakeOT() { var t = new uint[256]; for (uint i = 0; i < 256; i++) { uint r = i << 24; for (int k = 0; k < 8; k++) r = (r & 0x80000000) != 0 ? (r << 1) ^ 0x04C11DB7 : (r << 1); t[i] = r; } return t; }
   static void Page(Stream o, byte[] data, int htype, long gran, int seq) {
@@ -153,7 +168,7 @@ static class Au {
 }
 
 // ---------------- one line ----------------
-class Job { public string Wav, AwcHex, IdHex; public long AwcAbs; public uint Id; public int Stream = -1; public string StreamText = ""; public long AwcSize; }
+class Job { public string Wav, AwcHex, IdHex, Source; public long AwcAbs; public uint Id; public int Stream = -1; public string StreamText = ""; public long AwcSize; }
 class Result {
   public Job J; public bool Ok; public string Reason = "";
   public long RangeAbs; public int Len; public uint CrcOrig; public byte[] Data; public List<byte[]> OrigPk, NewPk;
@@ -178,9 +193,11 @@ static class Line {
     var f = s.Get(0x76); var d = s.Get(0x55);
     if (f == null || d == null) return "no format/data chunk";
     if (f.Size < 0x20) return "format chunk small";
+    if (d.Size == 0) return "empty data chunk";
     if ((long)d.Off + d.Size > j.AwcSize || (long)f.Off + f.Size > j.AwcSize) return "chunk outside awc";
-    fmt = Awc.Read(fs, j.AwcAbs + f.Off, f.Size);
+    fmt = Awc.Read(fs, j.AwcAbs + f.Off, 0x20);
     if (fmt[0x1c] != 0x0b) return "not opus (codec 0x" + fmt[0x1c].ToString("x2") + ")";
+    if (BitConverter.ToInt32(fmt, 0) <= 0) return "invalid sample count";
     dataAbs = j.AwcAbs + d.Off; data = Awc.Read(fs, dataAbs, d.Size);
     return null; }
 
@@ -189,6 +206,7 @@ static class Line {
     string e = Locate(j, fs, hdr(j.AwcAbs), out s, out fmt, out data, out dataAbs);
     if (e != null) { Fail(r, e); return; }
     r.StreamIndex = s.Index;
+    if (s.Index != j.Stream) { Fail(r, "stream does not match zero-based AWC index"); return; }
     var per = new List<int>(); string perr;
     var orig = Awc.Packets(data, 0, data.Length, per, out perr);
     if (orig == null) { Fail(r, "parse " + perr); return; }
@@ -207,10 +225,10 @@ static class Line {
       if (e != null) { Fail(r, "decode " + e); return; }
       var conv = Au.ReadRawF32(fc); var od = Au.ReadRawF32(fd); r.ConvSmp48 = conv.Length;
       if (conv.Length < smp / 4) { Fail(r, "converted wav too short " + conv.Length + " vs " + smp); return; }
-      // timing: does the converted voice start where Lucia's does? (muting silent frames and lip sync assume it)
+      // timing: does the converted voice start where the original does? (muting silent frames and lip sync assume it)
       double ec, ec0; int lag = Au.EnvLag(od, conv, smp, C.EnvHop, C.EnvLags, out ec, out ec0);
       r.AlignMs = lag * C.EnvHop / 48.0; r.EnvCorr = ec; r.EnvCorr0 = ec0;
-      if (C.MaxAlignMs > 0 && ec >= C.MinEnvCorr && Math.Abs(r.AlignMs) > C.MaxAlignMs) { Fail(r, "timing offset " + r.AlignMs.ToString("F1", C.Inv) + " ms vs Lucia (envelope corr " + ec.ToString("F2", C.Inv) + ")"); return; }
+      if (C.MaxAlignMs > 0 && ec >= C.MinEnvCorr && Math.Abs(r.AlignMs) > C.MaxAlignMs) { Fail(r, "timing offset " + r.AlignMs.ToString("F1", C.Inv) + " ms vs original (envelope corr " + ec.ToString("F2", C.Inv) + ")"); return; }
       // pad / trim to the format sample count, then gate
       int len = N * 960; var g = new float[len + 960];
       Array.Copy(conv, g, Math.Min(conv.Length, smp));
@@ -282,9 +300,8 @@ static class PackIO {
       ms.Position = (long)(probeOff - 0x80); foreach (var p in probes) { w.Write(p.Hash); w.Write(p.LineIndex); w.Write(p.PktLen); w.Write(p.Kind); w.Write((byte)0); }
     }
     uint tablesCrc = Crc.Of(tab, 0, tab.Length);
-    string tmp = path + ".tmp";
     uint blobCrc = 0xFFFFFFFFu;
-    using (var fs = new FileStream(tmp, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 1 << 20)) {
+    using (var fs = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1 << 20)) {
       fs.Write(new byte[128], 0, 128); fs.Write(tab, 0, tab.Length);
       var zero = new byte[16]; ulong pos = 0;
       for (int i = 0; i < blobItems.Count; i++) {
@@ -305,8 +322,6 @@ static class PackIO {
       fs.Position = 0; fs.Write(h, 0, 128); fs.Flush(true);
       if (fs.Length != (long)fileSize) throw new Exception("file size " + fs.Length + " != " + fileSize);
     }
-    if (File.Exists(path)) File.Delete(path);
-    File.Move(tmp, path);
   }
 
   // Section 3 validation. Returns null on success, else the PACK FAIL reason. checkBlob = verify_pack_blob.
@@ -325,10 +340,13 @@ static class PackIO {
       v.ProbeCount = BitConverter.ToUInt32(h, 0x50); v.BlobOff = BitConverter.ToUInt64(h, 0x58); v.BlobSize = BitConverter.ToUInt64(h, 0x60);
       ulong fsz = BitConverter.ToUInt64(h, 0x68); v.BuildTime = BitConverter.ToUInt32(h, 0x70); v.TablesCrc = BitConverter.ToUInt32(h, 0x74); v.BlobCrc = BitConverter.ToUInt32(h, 0x78);
       if (fsz != (ulong)size) return "file_size " + fsz + " actual " + size;
-      if (v.BlobOff % 4096 != 0) return "blob_off align"; if (v.BlobSize % 16 != 0) return "blob_size align"; if (v.BlobOff + v.BlobSize != fsz) return "blob end";
+      if (v.BlobOff % 4096 != 0) return "blob_off align"; if (v.BlobSize % 16 != 0) return "blob_size align"; if (v.BlobOff > fsz || v.BlobSize != fsz - v.BlobOff) return "blob end";
+      if (v.GuardCount == 0) return "guard table empty";
+      // This builder supports one dedicated 0x55 chunk per line (PACK-FORMAT, sections 2.3-2.5).
+      if (v.RangeCount != v.LineCount || v.RCount != v.LineCount) return "expected one range and index per dialogue line";
       var secs = new[] { new { O = v.GuardOff, N = (ulong)v.GuardCount * 16 }, new { O = v.RangeOff, N = (ulong)v.RangeCount * 24 }, new { O = v.LineOff, N = (ulong)v.LineCount * 24 }, new { O = v.RIndexOff, N = (ulong)v.RCount * 4 }, new { O = v.ProbeOff, N = (ulong)v.ProbeCount * 16 } };
       ulong prevEnd = 0x80;
-      foreach (var sct in secs) { if (sct.O % 16 != 0) return "table align"; if (sct.O < prevEnd) return "table order/overlap"; if (sct.O + sct.N > v.BlobOff) return "table past blob"; prevEnd = sct.O + sct.N; }
+      foreach (var sct in secs) { if (sct.O % 16 != 0) return "table align"; if (sct.O < prevEnd) return "table order/overlap"; if (sct.O > v.BlobOff || sct.N > v.BlobOff - sct.O) return "table past blob"; prevEnd = sct.O + sct.N; }
       if (v.GuardOff != 0x80) return "guard_off";
       var tab = new byte[v.BlobOff - 0x80]; Awc.ReadAt(fs, 0x80, tab, 0, tab.Length);
       if (Crc.Of(tab, 0, tab.Length) != v.TablesCrc) return "tables_crc32";
@@ -344,21 +362,22 @@ static class PackIO {
       for (int s = 0; s < 5; s++) for (ulong q = ends[s]; q < nexts[s]; q++) if (tab[T(q)] != 0) return "nonzero gap at 0x" + q.ToString("x");
       if (BitConverter.ToUInt32(h, 0x54) != 0) return "reserved0";
       // guard invariants
-      for (int i = 0; i < v.GuardCount; i++) { var g = v.Guards[i]; if (g.Len < 1 || g.Len > 65536) return "guard len"; if (g.Abs + g.Len > v.ArchiveSize) return "guard past archive"; if (i > 0 && v.Guards[i - 1].Abs > g.Abs) return "guard order"; }
+      for (int i = 0; i < v.GuardCount; i++) { var g = v.Guards[i]; if (g.Len < 1 || g.Len > 65536) return "guard len"; if (g.Abs > v.ArchiveSize || g.Len > v.ArchiveSize - g.Abs) return "guard past archive"; if (i > 0 && v.Guards[i - 1].Abs > g.Abs) return "guard order"; }
       // 2.3
       for (int i = 0; i < v.RangeCount; i++) { var r = v.Ranges[i];
         if (r.Len == 0) return "range len 0 #" + i;
+        if (r.Abs > v.ArchiveSize || r.Len > v.ArchiveSize - r.Abs) return "range past archive #" + i;
         if (i + 1 < v.RangeCount && r.Abs + r.Len > v.Ranges[i + 1].Abs) return "range overlap #" + i;
-        if (r.Abs + r.Len > v.ArchiveSize) return "range past archive #" + i;
         if ((ulong)r.DataOff16 * 16 + r.Len > v.BlobSize) return "range past blob #" + i;
         if (r.LineIndex >= v.LineCount) return "range line_index #" + i; }
       var shareLen = new Dictionary<uint, uint>();
       foreach (var r in v.Ranges) { uint l; if (shareLen.TryGetValue(r.DataOff16, out l)) { if (l != r.Len) return "shared data_off16 with different len"; } else shareLen[r.DataOff16] = r.Len; }
       // 2.4 / 2.5
       for (int i = 0; i < v.LineCount; i++) { var l = v.Lines[i];
-        if ((ulong)l.RFirst + l.RCount > v.RCount) return "line rindex #" + i;
+        if (l.RCount != 1 || l.RFirst >= v.RCount) return "line rindex #" + i;
+        uint ri = v.RIndex[l.RFirst];
+        if (ri >= v.RangeCount || v.Ranges[ri].LineIndex != i) return "range owner mismatch for line #" + i;
         if (i > 0) { var p = v.Lines[i - 1]; if (p.AwcAbs > l.AwcAbs || (p.AwcAbs == l.AwcAbs && p.Stream > l.Stream)) return "line order #" + i; } }
-      foreach (var x in v.RIndex) if (x >= v.RangeCount) return "rindex value";
       foreach (var p in v.Probes) if (p.LineIndex >= v.LineCount) return "probe line_index";
       for (int i = 1; i < v.ProbeCount; i++) { var a = v.Probes[i - 1]; var b = v.Probes[i]; if (a.Hash > b.Hash || (a.Hash == b.Hash && (a.Kind > b.Kind || (a.Kind == b.Kind && a.LineIndex > b.LineIndex)))) return "probe order"; }
       if (checkBlob) {
@@ -377,62 +396,210 @@ static class Program {
   static void L(string s) { string line = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", C.Inv) + "  " + s; lock (LogLock) { Console.WriteLine(line); if (Log != null) { Log.WriteLine(line); Log.Flush(); } } }
   static string Arg(string[] a, string k, string def) { for (int i = 0; i + 1 < a.Length; i++) if (a[i] == k) return a[i + 1]; return def; }
 
+  static void Usage() {
+    Console.WriteLine(@"buildpack build  --lines jobs.tsv [--out file.pack] [--allow-partial] + common options
+buildpack verify [--pack file.pack] [--sample 50] [--listen new-folder [--lines jobs.tsv]] + common options
+
+Common options
+  --speaker lucia|jason --archive story000.rpf --awc banks.csv --wavs converted
+  [--ffmpeg path\to\ffmpeg.exe] [--log file.log] [--report file.tsv]
+Build options
+  [--workers N] [--minage-sec 0] [--limit N] [--max-align-ms 10] [--min-env-corr 0.6]
+
+Default filenames are fem-protag-voice.pack (lucia) and male-protag-voice.pack (jason).
+Build requires every selected line unless --allow-partial is specified.
+Listen exports only passing decoded replacements. Add --lines to index the original source paths.
+See README.md for index formats and the read-only archive requirement.");
+  }
+
+  static string Required(string[] args, string name) {
+    var value = Arg(args, name, null);
+    if (string.IsNullOrWhiteSpace(value)) throw new ArgumentException("Missing " + name);
+    return value;
+  }
+
+  static string InputFile(string path) {
+    path = Path.GetFullPath(path);
+    if (!File.Exists(path)) throw new FileNotFoundException("File not found: " + path);
+    return path;
+  }
+
+  static string FfmpegPath(string[] args) {
+    string path = Arg(args, "--ffmpeg", null);
+    if (path != null) return InputFile(path);
+    foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator)) {
+      if (string.IsNullOrWhiteSpace(dir)) continue;
+      path = Path.Combine(dir.Trim().Trim('"'), "ffmpeg.exe");
+      if (File.Exists(path)) return Path.GetFullPath(path);
+    }
+    throw new FileNotFoundException("ffmpeg.exe not on PATH. Pass --ffmpeg with the executable path.");
+  }
+
   static int Main(string[] args) {
-    try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
-    if (args.Length < 1) { Console.WriteLine("usage: buildpack build --out <pack> [--report <tsv>] [--log <log>] [--workers N] [--minage-sec 120] [--limit N]\n       buildpack verify --pack <pack> [--sample 50] [--report <tsv>] [--log <log>]"); return 2; }
-    string mode = args[0];
-    string outPath = Arg(args, "--out", Arg(args, "--pack", @"C:\VIctory\research\voice\inject\out\vicki-voice.pack"));
-    string logPath = Arg(args, "--log", Path.ChangeExtension(outPath, mode == "verify" ? ".verify.log" : ".build.log"));
-    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(logPath)));
-    Log = new StreamWriter(logPath, mode == "verify", new UTF8Encoding(false));
-    try { return mode == "build" ? Build(args, outPath) : mode == "verify" ? Verify(args, outPath) : 2; }
-    catch (Exception e) { L("FATAL " + e); return 1; }
-    finally { Log.Dispose(); } }
+    if (args.Length == 0 || args.Contains("--help") || args.Contains("-h")) { Usage(); return args.Length == 0 ? 2 : 0; }
+    try {
+      string mode = args[0];
+      if (mode != "build" && mode != "verify") throw new ArgumentException("Expected build or verify");
+      bool build = mode == "build";
+      var options = new HashSet<string>("--speaker --archive --awc --wavs --ffmpeg --log --report".Split(' '));
+      options.UnionWith((build ? "--lines --out --allow-partial --workers --minage-sec --limit --max-align-ms --min-env-corr"
+                               : "--pack --sample --listen --lines").Split(' '));
+      for (int i = 1; i < args.Length; i++) {
+        string key = args[i];
+        if (!options.Remove(key)) throw new ArgumentException("Unknown or duplicate option " + key);
+        if (key == "--allow-partial") continue;
+        if (++i >= args.Length || string.IsNullOrWhiteSpace(args[i]) || args[i].StartsWith("--"))
+          throw new ArgumentException("Missing value for " + key);
+      }
+      C.Speaker = Required(args, "--speaker").ToLowerInvariant();
+      if (C.Speaker != "lucia" && C.Speaker != "jason") throw new ArgumentException("--speaker must be lucia or jason");
+      C.Rpf = InputFile(Required(args, "--archive"));
+      C.AwcCsv = InputFile(Required(args, "--awc"));
+      if (!build && args.Contains("--lines") && !args.Contains("--listen"))
+        throw new ArgumentException("On verify, --lines requires --listen");
+      if (build || args.Contains("--lines")) C.Tsv = InputFile(Required(args, "--lines"));
+      C.Wavs = Path.GetFullPath(Required(args, "--wavs"));
+      if (!Directory.Exists(C.Wavs)) throw new DirectoryNotFoundException("No WAV folder " + C.Wavs);
+      C.Ff = FfmpegPath(args);
+      C.Tmp = Path.Combine(Path.GetTempPath(), "buildpack-" + Guid.NewGuid().ToString("N"));
+      string defaultPack = C.Speaker == "lucia" ? "fem-protag-voice.pack" : "male-protag-voice.pack";
+      string pack = Path.GetFullPath(Arg(args, build ? "--out" : "--pack", defaultPack));
+      if (!build) InputFile(pack);
+      string log = Path.GetFullPath(Arg(args, "--log", Path.ChangeExtension(pack, "." + mode + ".log")));
+      string report = Path.GetFullPath(Arg(args, "--report", Path.ChangeExtension(pack, build ? ".report.tsv" : ".verify.tsv")));
+      if (!pack.EndsWith(".pack", StringComparison.OrdinalIgnoreCase) || !log.EndsWith(".log", StringComparison.OrdinalIgnoreCase)
+          || !report.EndsWith(".tsv", StringComparison.OrdinalIgnoreCase))
+        throw new ArgumentException("Expected .pack, .log and .tsv extensions");
+      var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+      foreach (var path in new[] { C.Rpf, C.AwcCsv, C.Tsv, C.Ff, pack, log, report })
+        if (path != null && !paths.Add(path)) throw new ArgumentException("Paths must be distinct: " + path);
+      foreach (var path in new[] { pack, log, report }) Directory.CreateDirectory(Path.GetDirectoryName(path));
+      Log = new StreamWriter(log, !build, new UTF8Encoding(false));
+      L(mode + " " + C.Speaker + " with " + C.Ff);
+      try { Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal; } catch { }
+      return build ? Build(args, pack, report) : Verify(args, pack, report);
+    } catch (ArgumentException e) { Console.Error.WriteLine(e.Message); Usage(); return 2; }
+      catch (Exception e) { L("FATAL " + e.Message); return 1; }
+    finally {
+      if (Log != null) Log.Dispose();
+      if (C.Tmp != null && Directory.Exists(C.Tmp)) try { Directory.Delete(C.Tmp); } catch (IOException) { }
+    }
+  }
+
+  // TextFieldParser supports quoted CSV and TSV fields, including paths containing commas.
+  static IEnumerable<string[]> Rows(string path, string delimiter) {
+    using (var p = new TextFieldParser(path, new UTF8Encoding(false, true), true)) {
+      p.SetDelimiters(delimiter);
+      int columns = 0;
+      while (!p.EndOfData) {
+        long row = p.LineNumber;
+        var f = p.ReadFields();
+        if (f == null) break;
+        if (columns == 0) {
+          if (f.Distinct().Count() != f.Length) throw new InvalidDataException(path + ": duplicate column name");
+          columns = f.Length;
+        }
+        if (columns != f.Length) throw new InvalidDataException(path + " row " + row + ": wrong column count");
+        yield return f;
+      }
+    }
+  }
+
+  static string Address(string value, string where) {
+    long offset;
+    if (!long.TryParse(value, NumberStyles.AllowHexSpecifier, C.Inv, out offset) || offset < 0)
+      throw new InvalidDataException(where + ": invalid hexadecimal awc_abs " + value);
+    return offset.ToString("x", C.Inv);
+  }
 
   static Dictionary<string, long> AwcSizes() {
-    var d = new Dictionary<string, long>();
-    foreach (var ln in File.ReadLines(C.AwcCsv).Skip(1)) { var f = ln.Split(','); if (f.Length < 4) continue; string abs = f[2].Trim('"'); long sz; if (long.TryParse(f[3].Trim('"'), out sz)) d[abs] = sz; }
-    return d; }
-  static Dictionary<string, string> TsvStreams() { // key awc_abs_lineid -> stream text (first row); conflicting values marked
-    var d = new Dictionary<string, string>(); var hdr = File.ReadLines(C.Tsv).First().Split('\t');
-    int ia = Array.IndexOf(hdr, "awc_abs"), ii = Array.IndexOf(hdr, "line_id"), isx = Array.IndexOf(hdr, "stream");
-    foreach (var ln in File.ReadLines(C.Tsv).Skip(1)) { var f = ln.Split('\t'); if (f.Length <= Math.Max(ia, Math.Max(ii, isx))) continue;
-      string k = f[ia].ToLowerInvariant() + "_" + f[ii].ToLowerInvariant(); string old; if (!d.TryGetValue(k, out old)) d[k] = f[isx]; else if (old != f[isx] && !old.StartsWith("!")) d[k] = "!" + old + "|" + f[isx]; }
-    return d; }
+    var sizes = new Dictionary<string, long>();
+    int ia = -1, iz = -1, row = 0;
+    long archiveSize = new FileInfo(C.Rpf).Length;
+    foreach (var f in Rows(C.AwcCsv, ",")) {
+      if (++row == 1) {
+        ia = Array.IndexOf(f, "awc_abs"); iz = Array.IndexOf(f, "size");
+        if (ia < 0 || iz < 0) {
+          if (f.Length < 4) throw new InvalidDataException("Expected CSV columns awc_abs,size or legacy columns 3 and 4");
+          ia = 2; iz = 3;
+        }
+        continue;
+      }
+      string where = C.AwcCsv + " row " + row;
+      string key = Address(f[ia], where);
+      long size;
+      if (!long.TryParse(f[iz], NumberStyles.None, C.Inv, out size) || size < 16 || size > archiveSize - Convert.ToInt64(key, 16))
+        throw new InvalidDataException(where + ": invalid size or bank outside archive");
+      if (sizes.ContainsKey(key)) throw new InvalidDataException(where + ": duplicate bank " + key);
+      sizes.Add(key, size);
+    }
+    if (sizes.Count == 0) throw new InvalidDataException("Empty bank index " + C.AwcCsv);
+    return sizes;
+  }
 
-  static int Build(string[] args, string outPath) {
+  static List<Job> ReadJobs(bool withSources = false) {
+    var jobs = new List<Job>();
+    var seen = new HashSet<string>();
+    int ia = -1, ii = -1, isx = -1, id = -1, source = -1, row = 0;
+    foreach (var f in Rows(C.Tsv, "\t")) {
+      if (++row == 1) {
+        ia = Array.IndexOf(f, "awc_abs"); ii = Array.IndexOf(f, "line_id");
+        isx = Array.IndexOf(f, "stream"); id = Array.IndexOf(f, "id");
+        source = Array.IndexOf(f, "source");
+        if (withSources && (source < 0 || id < 0)) throw new InvalidDataException("Listening index requires source and id in --lines");
+        if (ia < 0 || ii < 0 || isx < 0) throw new InvalidDataException("Expected TSV columns awc_abs, line_id and stream");
+        continue;
+      }
+      string where = C.Tsv + " row " + row;
+      string awc = Address(f[ia], where);
+      uint line; int stream;
+      if (f[ii].Length != 8 || !uint.TryParse(f[ii], NumberStyles.AllowHexSpecifier, C.Inv, out line) || line > 0x1fffffff)
+        throw new InvalidDataException(where + ": expected 8 hex digits and a 29-bit line_id");
+      if (!int.TryParse(f[isx], NumberStyles.None, C.Inv, out stream))
+        throw new InvalidDataException(where + ": expected zero-based decimal stream index");
+      string key = awc + "_" + line.ToString("x8", C.Inv);
+      if (!seen.Add(key)) throw new InvalidDataException(where + ": duplicate bank/line " + key);
+      string stem = C.Speaker + "_" + key;
+      if (id >= 0) {
+        if (f[id] != "lucia_" + key && f[id] != "jason_" + key)
+          throw new InvalidDataException(where + ": id must be lucia_" + key + " or jason_" + key);
+        if (f[id] != stem) continue;
+      }
+      string original = null;
+      if (withSources) {
+        if (!f[source].EndsWith(".wav", StringComparison.OrdinalIgnoreCase))
+          throw new InvalidDataException(where + ": expected original source WAV path");
+        original = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(C.Tsv), f[source]));
+      }
+      jobs.Add(new Job { Source = original, Wav = Path.Combine(C.Wavs, stem + ".wav"), AwcHex = awc, AwcAbs = Convert.ToInt64(awc, 16),
+                         IdHex = line.ToString("x8", C.Inv), Id = line, StreamText = f[isx], Stream = stream });
+    }
+    if (jobs.Count == 0) throw new InvalidDataException("No lines for " + C.Speaker + " in " + C.Tsv);
+    return jobs;
+  }
+
+  static int Build(string[] args, string outPath, string report) {
     var total = Stopwatch.StartNew();
-    string report = Arg(args, "--report", Path.ChangeExtension(outPath, ".report.tsv"));
-    int workers = int.Parse(Arg(args, "--workers", Math.Max(1, Environment.ProcessorCount - 2).ToString()));
-    int minAge = int.Parse(Arg(args, "--minage-sec", "120")); int limit = int.Parse(Arg(args, "--limit", "0"));
+    int workers = int.Parse(Arg(args, "--workers", Math.Min(4, Environment.ProcessorCount).ToString()));
+    int minAge = int.Parse(Arg(args, "--minage-sec", "0")); int limit = int.Parse(Arg(args, "--limit", "0"));
     C.MaxAlignMs = double.Parse(Arg(args, "--max-align-ms", "10"), C.Inv); C.MinEnvCorr = double.Parse(Arg(args, "--min-env-corr", "0.6"), C.Inv);
-    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))); Directory.CreateDirectory(C.Tmp);
+    if (workers < 1 || minAge < 0 || limit < 0 || !(C.MaxAlignMs >= 0 && C.MaxAlignMs <= double.MaxValue)
+        || !(C.MinEnvCorr >= 0 && C.MinEnvCorr <= 1)) throw new ArgumentException("Invalid worker count, age, limit or timing threshold");
+    Directory.CreateDirectory(C.Tmp);
     L("BUILD start; out " + outPath + " workers " + workers + " minage " + minAge + "s limit " + limit);
     long archiveSize = new FileInfo(C.Rpf).Length; L("archive " + C.Rpf + " size " + archiveSize);
-    var sizes = AwcSizes(); var streams = TsvStreams(); L("tables: awc-story000 " + sizes.Count + " AWCs, tsv " + streams.Count + " (awc,line) pairs");
+    var sizes = AwcSizes(); var selected = ReadJobs();
+    if (limit > 0) selected = selected.Take(limit).ToList();
     DateTime cut = DateTime.UtcNow.AddSeconds(-minAge);
-    var re = new System.Text.RegularExpressions.Regex(@"^lucia_([0-9a-f]+)_([0-9a-f]{8})\.wav$");
-    var files = new DirectoryInfo(C.Wavs).GetFiles("lucia_*.wav"); int young = 0;
-    var jobs = new List<Job>(); var pre = new List<Result>(); var missing = new List<Result>(); var haveWav = new HashSet<string>();
-    foreach (var fi in files.OrderBy(f => f.Name, StringComparer.Ordinal)) {
-      var m0 = re.Match(fi.Name); if (m0.Success) haveWav.Add(m0.Groups[1].Value + "_" + m0.Groups[2].Value);
-      if (fi.LastWriteTimeUtc >= cut) { young++;
-        if (m0.Success) missing.Add(new Result { J = new Job { Wav = fi.FullName, AwcHex = m0.Groups[1].Value, IdHex = m0.Groups[2].Value }, Status = "missing", Reason = "wav younger than " + minAge + "s (still being written?)" });
-        continue; }
-      var j = new Job { Wav = fi.FullName }; var m = re.Match(fi.Name);
-      if (!m.Success) { pre.Add(new Result { J = j, Reason = "bad file name" }); continue; }
-      j.AwcHex = m.Groups[1].Value; j.IdHex = m.Groups[2].Value; j.AwcAbs = Convert.ToInt64(j.AwcHex, 16); j.Id = Convert.ToUInt32(j.IdHex, 16);
-      string st; if (!streams.TryGetValue(j.AwcHex + "_" + j.IdHex, out st)) { pre.Add(new Result { J = j, Reason = "not in lines-lucia.tsv" }); continue; }
-      j.StreamText = st; int sv; if (int.TryParse(st, NumberStyles.Integer, C.Inv, out sv)) j.Stream = sv;
-      long sz; if (!sizes.TryGetValue(j.AwcHex, out sz)) { pre.Add(new Result { J = j, Reason = "awc not in awc-story000.csv" }); continue; }
-      j.AwcSize = sz; if (j.AwcAbs + sz > archiveSize) { pre.Add(new Result { J = j, Reason = "awc past archive end" }); continue; }
-      if ((j.Id & 0xE0000000u) != 0) { pre.Add(new Result { J = j, Reason = "line_id over 29 bits" }); continue; }
-      jobs.Add(j); }
-    int noWav = 0;
-    foreach (var k in streams.Keys.OrderBy(x => x, StringComparer.Ordinal)) { if (haveWav.Contains(k)) continue; noWav++; int u = k.IndexOf('_');
-      missing.Add(new Result { J = new Job { Wav = "lucia_" + k + ".wav", AwcHex = k.Substring(0, u), IdHex = k.Substring(u + 1), StreamText = streams[k] }, Status = "missing", Reason = "no converted wav" }); }
-    if (limit > 0 && jobs.Count > limit) jobs = jobs.Take(limit).ToList();
-    L("wavs " + files.Length + ", younger than " + minAge + "s (left alone) " + young + ", pre-skipped " + pre.Count + ", to process " + jobs.Count + "; tsv lines with no converted wav " + noWav);
+    var jobs = new List<Job>(); var pre = new List<Result>();
+    foreach (var j in selected) {
+      if (!sizes.TryGetValue(j.AwcHex, out j.AwcSize)) pre.Add(new Result { J = j, Reason = "bank missing from CSV" });
+      else if (!File.Exists(j.Wav)) pre.Add(new Result { J = j, Status = "missing", Reason = "no converted wav" });
+      else if (minAge > 0 && File.GetLastWriteTimeUtc(j.Wav) >= cut)
+        pre.Add(new Result { J = j, Status = "missing", Reason = "wav younger than " + minAge + "s" });
+      else jobs.Add(j);
+    }
+    L("banks " + sizes.Count + ", selected " + selected.Count + ", skipped before conversion " + pre.Count + ", to process " + jobs.Count);
     L(string.Format(C.Inv, "checks: gain > {0} dB, or > {1} dB with a peak cut beyond {2} dB -> skipped; timing offset > {3} ms (when envelope corr >= {4}) -> skipped{5}", C.MaxGainDb, C.SoftGainDb, C.MaxCutDb, C.MaxAlignMs, C.MinEnvCorr, C.MaxAlignMs > 0 ? "" : " (timing check off: report only)"));
 
     var hdrs = new ConcurrentDictionary<long, Lazy<AwcHdr>>();
@@ -482,22 +649,17 @@ static class Program {
       Action<ulong, uint> addG = (abs, len) => { if (gset.Contains(abs)) return; gset.Add(abs); var b = Awc.Read(fs, (long)abs, (int)len); guards.Add(new Guard { Abs = abs, Len = len, Crc = Crc.Of(b, 0, b.Length) }); };
       addG(0, (uint)Math.Min(4096L, archiveSize));
       if (ranges.Count > 0) for (int k = 0; k <= 30; k++) { int idx = (int)Math.Round(k * (ranges.Count - 1) / 30.0, MidpointRounding.AwayFromZero); var r = ranges[idx]; addG(r.Abs, Math.Min(4096u, r.Len)); }
-      var rng = new Random(0x5656504B); ulong maxPage = (ulong)(archiveSize - 4096) / 4096;
-      while (guards.Count < 64) { ulong pg = (ulong)(rng.NextDouble() * (maxPage + 1)); if (pg > maxPage) pg = maxPage; addG(pg * 4096, 4096); }
+      var rng = new Random(0x5656504B); ulong maxPage = (ulong)Math.Max(0L, archiveSize / 4096 - 1);
+      int target = (int)Math.Min(64L, archiveSize / 4096);
+      while (guards.Count < target) { ulong pg = (ulong)(rng.NextDouble() * (maxPage + 1)); if (pg > maxPage) pg = maxPage; addG(pg * 4096, 4096); }
     }
     guards = guards.OrderBy(g => g.Abs).ToList();
-    PackIO.Write(outPath, (ulong)archiveSize, guards, ranges, lt, rindex, probes, blobItems, blobOffs, bpos);
-    double tAsm = swa.Elapsed.TotalSeconds;
-    // ---- self-test (section 3) ----
-    var swv = Stopwatch.StartNew(); PackView v; string fail = PackIO.Load(outPath, true, out v);
-    L(fail == null ? string.Format(C.Inv, "SELFTEST pack valid (section 3 incl. blob crc) in {0:F1}s; id {1:x8}", swv.Elapsed.TotalSeconds, v.HeaderCrc) : "SELFTEST PACK FAIL " + fail);
-
     // ---- report ----
     var allRes = pre.Concat(all).OrderBy(r => Path.GetFileName(r.J.Wav), StringComparer.Ordinal).ToList();
     using (var w = new StreamWriter(report, false, new UTF8Encoding(false))) {
       w.WriteLine("wav\tawc_abs\tline_id\tstream_tsv\tstream_index\tstatus\treason\tpackets\tsilent\tsamples\tconv_samples48\tdata_abs\tdata_len\tgain_db\tpeak_scale_db\torig_active_dbfs\ttoc_diff\tshared\tms\talign_ms\tenv_corr\tenv_corr_lag0");
       Func<double, string, string> F = (x, f) => double.IsNaN(x) ? "" : x.ToString(f, C.Inv);
-      foreach (var r in allRes.Concat(missing)) {
+      foreach (var r in allRes) {
         string shared = r.Ok && itemOf.ContainsKey(r) && users[itemOf[r]] > 1 ? "1" : "0";
         w.WriteLine(string.Join("\t", new[] { Path.GetFileName(r.J.Wav), r.J.AwcHex ?? "", r.J.IdHex ?? "", r.J.StreamText, r.StreamIndex.ToString(), r.Status ?? (r.Ok ? "ok" : "skipped"), r.Reason,
           r.Packets.ToString(), r.Silent.ToString(), r.Smp.ToString(), r.ConvSmp48.ToString(), r.RangeAbs > 0 ? r.RangeAbs.ToString("x") : "", r.Len.ToString(),
@@ -505,61 +667,112 @@ static class Program {
           F(r.AlignMs, "F1"), F(r.EnvCorr, "F3"), F(r.EnvCorr0, "F3") })); } }
     // ---- summary ----
     int nAll = allRes.Count, nOk = lines.Count;
-    int nTsv = streams.Count, nYoungTsv = missing.Count(r => r.Reason.StartsWith("wav younger") && streams.ContainsKey(r.J.AwcHex + "_" + r.J.IdHex));
-    L(string.Format(C.Inv, "RESULT lines considered {0}, ok {1}, skipped {2} ({3:F2}%)", nAll, nOk, nAll - nOk, 100.0 * (nAll - nOk) / Math.Max(1, nAll)));
-    int nSkipTsv = allRes.Count(r => !r.Ok && r.J.AwcHex != null && streams.ContainsKey(r.J.AwcHex + "_" + r.J.IdHex));
-    L(string.Format(C.Inv, "RESULT tsv lines {0}: in pack {1} ({2:F1}%), stay Lucia {3}: no converted wav {4}, wav too new {5}, skipped by checks {6}{7}",
-      nTsv, nOk, 100.0 * nOk / Math.Max(1, nTsv), nTsv - nOk, noWav, nYoungTsv, nSkipTsv, limit > 0 ? ", not processed (--limit) " + (nTsv - nOk - noWav - nYoungTsv - nSkipTsv) : ""));
+    L(string.Format(C.Inv, "RESULT selected {0}, accepted {1}, skipped {2} ({3:F2}%)", nAll, nOk, nAll - nOk, 100.0 * (nAll - nOk) / Math.Max(1, nAll)));
     foreach (var gr in allRes.Where(r => !r.Ok).GroupBy(r => ReasonClass(r.Reason)).OrderByDescending(g => g.Count())) L("  skip " + gr.Count() + "  " + gr.Key + "   e.g. " + Path.GetFileName(gr.First().J.Wav) + ": " + gr.First().Reason);
     var al = all.Where(r => !double.IsNaN(r.AlignMs)).ToList();
     if (al.Count > 0) L(string.Format(C.Inv, "timing: {0} lines measured; |offset| <= 2.5 ms {1}, <= 10 ms {2}, > 10 ms {3} (of which envelope corr < {4}: {5}, kept); envelope corr median {6:F2}",
       al.Count, al.Count(r => Math.Abs(r.AlignMs) <= 2.5), al.Count(r => Math.Abs(r.AlignMs) <= 10), al.Count(r => Math.Abs(r.AlignMs) > 10), C.MinEnvCorr, al.Count(r => Math.Abs(r.AlignMs) > 10 && r.EnvCorr < C.MinEnvCorr), Median(al.Select(r => r.EnvCorr))));
-    int streamMatch = ok.Count(r => r.J.Stream == r.StreamIndex), streamNum = ok.Count(r => r.J.Stream >= 0);
-    L("tsv stream column (decimal) equals AWC stream index for " + streamMatch + " of " + streamNum + " ok lines");
     L(string.Format(C.Inv, "gain dB: min {0:F1} median {1:F1} max {2:F1}; peak-limited lines {3} (median cut {4:F1} dB); lines with silence slots {5}; toc differs (bandwidth) in {6} lines",
       ok.Count > 0 ? ok.Min(r => r.GainDb) : 0, Median(ok.Select(r => r.GainDb)), ok.Count > 0 ? ok.Max(r => r.GainDb) : 0, ok.Count(r => r.PeakScaleDb < -0.001), Median(ok.Where(r => r.PeakScaleDb < -0.001).Select(r => r.PeakScaleDb)), ok.Count(r => r.Silent > 0), ok.Count(r => r.TocMismatch > 0)));
+    if (nOk == 0 || (nOk != nAll && !args.Contains("--allow-partial"))) {
+      L("No pack published. Review " + report + (nOk > 0 ? " or use --allow-partial to include only accepted lines." : ""));
+      return 1;
+    }
+
+    // Validate the completed file before replacing a working pack on the same volume.
+    string candidate = outPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+    try {
+      PackIO.Write(candidate, (ulong)archiveSize, guards, ranges, lt, rindex, probes, blobItems, blobOffs, bpos);
+      PackView v; string fail = PackIO.Load(candidate, true, out v);
+      if (fail != null) { L("SELFTEST PACK FAIL " + fail); return 1; }
+      L("SELFTEST pack valid, id " + v.HeaderCrc.ToString("x8"));
+      if (File.Exists(outPath)) File.Replace(candidate, outPath, null);
+      else File.Move(candidate, outPath);
+    } finally { if (File.Exists(candidate)) File.Delete(candidate); }
+    double tAsm = swa.Elapsed.TotalSeconds;
     L(string.Format(C.Inv, "PACK {0}: {1} bytes; lines {2} ranges {3} guards {4} probes {5} blob {6} bytes ({7} items, {8} lines share an item)", outPath, new FileInfo(outPath).Length, lt.Count, ranges.Count, guards.Count, probes.Count, bpos, blobItems.Count, lt.Count(x => (x.Flags & 1) != 0)));
     L(string.Format(C.Inv, "TIMES process {0:F1}s ({1:F2} lines/s, {2} workers), assemble+write {3:F1}s, total {4:F1}s; report {5}", tProc, jobs.Count / Math.Max(tProc, 0.001), workers, tAsm, total.Elapsed.TotalSeconds, report));
-    return fail == null ? 0 : 1; }
+    return 0; }
 
   static string ReasonClass(string r) { if (r == null) return ""; int i = r.IndexOfAny(new[] { ':', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9' }); string s = i > 0 ? r.Substring(0, i).Trim() : r; return s.Length > 0 ? s : r; }
   static double Median(IEnumerable<double> xs) { var a = xs.OrderBy(x => x).ToArray(); return a.Length == 0 ? 0 : a[a.Length / 2]; }
 
   // ---------------- verify ----------------
-  static int Verify(string[] args, string packPath) {
+  static string VoiceId(LineE line) {
+    return C.Speaker + "_" + line.AwcAbs.ToString("x") + "_" + line.LineId.ToString("x8");
+  }
+
+  static StreamWriter ListeningIndex(string folder) {
+    if (folder == null) return null;
+    if (Directory.Exists(folder) || File.Exists(folder))
+      throw new IOException("Choose a new --listen folder. Path already exists: " + folder);
+    Directory.CreateDirectory(folder);
+    return new StreamWriter(new FileStream(Path.Combine(folder, "listen.tsv"), FileMode.CreateNew, FileAccess.Write),
+                            new UTF8Encoding(false));
+  }
+
+  static int Verify(string[] args, string packPath, string report) {
     var total = Stopwatch.StartNew(); int sample = int.Parse(Arg(args, "--sample", "50"));
-    string report = Arg(args, "--report", Path.ChangeExtension(packPath, ".verify.tsv"));
+    string listen = Arg(args, "--listen", null);
+    if (listen != null) listen = Path.GetFullPath(listen);
+    if (sample < 1) throw new ArgumentException("--sample must be positive");
     Directory.CreateDirectory(C.Tmp);
     L("VERIFY " + packPath + " sample " + sample);
     PackView v; string fail = PackIO.Load(packPath, true, out v);
     if (fail != null) { L("PACK FAIL " + fail); return 1; }
+    if (v.LineCount == 0) { L("Empty pack"); return 1; }
     L(string.Format(C.Inv, "PACK valid v1.0 id {0:x8} lines {1} ranges {2} guards {3} probes {4} blob {5} file {6}", v.HeaderCrc, v.LineCount, v.RangeCount, v.GuardCount, v.ProbeCount, v.BlobSize, v.FileSize));
     long archiveSize = new FileInfo(C.Rpf).Length; int bad = 0;
-    L("archive size " + archiveSize + (archiveSize == (long)v.ArchiveSize ? " = header archive_size" : " != header " + v.ArchiveSize)); if (archiveSize != (long)v.ArchiveSize) bad++;
+    L("archive size " + archiveSize + (archiveSize == (long)v.ArchiveSize ? " = header archive_size" : " != header " + v.ArchiveSize)); if (archiveSize != (long)v.ArchiveSize) return 1;
     var sizes = AwcSizes();
     using (var fs = new FileStream(C.Rpf, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.RandomAccess)) {
       // guards
       int gok = 0; foreach (var g in v.Guards) { var b = Awc.Read(fs, (long)g.Abs, (int)g.Len); if (Crc.Of(b, 0, b.Length) == g.Crc) gok++; }
-      L("GUARD " + gok + "/" + v.GuardCount + " CRC ok against story000.rpf"); if (gok != v.GuardCount) bad++;
+      L("GUARD " + gok + "/" + v.GuardCount + " CRC ok against the archive"); if (gok != v.GuardCount) return 1;
       // every range: original chunk length per AWC header, and crc of original bytes
       var hdrs = new Dictionary<ulong, AwcHdr>(); int lenOk = 0, crcOk = 0, blobLenOk = 0; var swr = Stopwatch.StartNew();
       for (int i = 0; i < v.LineCount; i++) { var l = v.Lines[i]; var r = v.Ranges[v.RIndex[l.RFirst]];
-        AwcHdr h; if (!hdrs.TryGetValue(l.AwcAbs, out h)) { long sz; sizes.TryGetValue(l.AwcAbs.ToString("x"), out sz); h = Awc.Header(fs, (long)l.AwcAbs, sz); hdrs[l.AwcAbs] = h; }
-        Strm s; if (h.Err == null && h.ById.TryGetValue(l.LineId, out s) && s != null) { var d = s.Get(0x55);
-          if (d != null && (ulong)l.AwcAbs + (ulong)d.Off == r.Abs && (uint)d.Size == r.Len) lenOk++; }
-        var ob = Awc.Read(fs, (long)r.Abs, (int)r.Len); if (Crc.Of(ob, 0, ob.Length) == r.CrcOrig) crcOk++;
+        long sz;
+        if (!sizes.TryGetValue(l.AwcAbs.ToString("x", C.Inv), out sz))
+          throw new InvalidDataException(VoiceId(l) + ": bank missing from CSV");
+        AwcHdr h;
+        if (!hdrs.TryGetValue(l.AwcAbs, out h)) hdrs[l.AwcAbs] = h = Awc.Header(fs, (long)l.AwcAbs, sz);
+        var job = new Job { AwcAbs = (long)l.AwcAbs, AwcSize = sz, Id = l.LineId };
+        Strm s; byte[] fmt, ob; long dataAbs;
+        string problem = Line.Locate(job, fs, h, out s, out fmt, out ob, out dataAbs);
+        if (problem != null) throw new InvalidDataException(VoiceId(l) + ": " + problem);
+        if (s.Index == l.Stream && (ulong)dataAbs == r.Abs && ob.Length == r.Len) lenOk++;
+        if (Crc.Of(ob, 0, ob.Length) == r.CrcOrig) crcOk++;
         if ((ulong)r.DataOff16 * 16 + r.Len <= v.BlobSize) blobLenOk++; }
       L(string.Format(C.Inv, "RANGES: {0}/{1} start and length equal the stream's original 0x55 chunk per the AWC header; {2}/{1} crc32_orig match the archive bytes; {3}/{1} replacement inside blob ({4:F1}s)", lenOk, v.LineCount, crcOk, blobLenOk, swr.Elapsed.TotalSeconds));
-      if (lenOk != v.LineCount || crcOk != v.LineCount) bad++;
+      if (lenOk != v.LineCount || crcOk != v.LineCount || blobLenOk != v.LineCount) return 1;
       // sample decode
       var rng = new Random(50); var idx = Enumerable.Range(0, (int)v.LineCount).OrderBy(x => rng.Next()).Take(sample).OrderBy(x => x).ToList();
+      var refs = new Dictionary<string, Job>();
+      if (C.Tsv != null) {
+        refs = ReadJobs(true).ToDictionary(j => Path.GetFileNameWithoutExtension(j.Wav));
+        // Speaker identity is supplied by the manifest. Check every packed line,
+        // even when a pilot or partial build contains only a subset of the jobs.
+        foreach (var line in v.Lines) {
+          Job job;
+          if (!refs.TryGetValue(VoiceId(line), out job) || job.Stream != line.Stream)
+            throw new InvalidDataException("No matching source row for " + VoiceId(line) + " in " + C.Tsv);
+        }
+        foreach (var li in idx) {
+          string id = VoiceId(v.Lines[li]);
+          if (!File.Exists(refs[id].Source))
+            throw new InvalidDataException("Missing source WAV for " + id + ": " + refs[id].Source);
+        }
+      }
       int pass = 0;
+      using (var index = ListeningIndex(listen))
       using (var w = new StreamWriter(report, false, new UTF8Encoding(false))) {
-        w.WriteLine("line_index\tawc_abs\tline_id\tlen_equal\tpkt_lengths_equal\tsamples_fmt\tdecoded_samples\tdur_s\tpeak_spliced\tactive_dbfs_spliced\tactive_dbfs_lucia\tactive_dbfs_conv_raw\tlevel_diff_db\tcorr_vs_conv\tcorr_vs_lucia\tpass\tnote");
+        if (index != null) index.WriteLine("id\tsource\tconverted\tpacked");
+        w.WriteLine("line_index\tawc_abs\tline_id\tlen_equal\tpkt_lengths_equal\tsamples_fmt\tdecoded_samples\tdur_s\tpeak_spliced\tactive_dbfs_spliced\tactive_dbfs_original\tactive_dbfs_conv_raw\tlevel_diff_db\tcorr_vs_conv\tcorr_vs_original\tpass\tnote");
         foreach (int li in idx) {
           var l = v.Lines[li]; var r = v.Ranges[v.RIndex[l.RFirst]]; string note = ""; string tg = "v_" + l.AwcAbs.ToString("x") + "_" + l.LineId.ToString("x8");
           var h = hdrs[l.AwcAbs]; Strm s = h.ById[l.LineId]; var fch = s.Get(0x76); var dch = s.Get(0x55);
-          var fmt = Awc.Read(fs, (long)l.AwcAbs + fch.Off, fch.Size); int smp = (int)BitConverter.ToUInt32(fmt, 0);
+          var fmt = Awc.Read(fs, (long)l.AwcAbs + fch.Off, 0x20); int smp = (int)BitConverter.ToUInt32(fmt, 0);
           // the spliced AWC view: original chunk bytes with the pack's bytes copied over [abs, abs+len)
           var orig = Awc.Read(fs, (long)l.AwcAbs + dch.Off, dch.Size); var spliced = (byte[])orig.Clone();
           var rep = PackIO.Blob(v, r); long rel = (long)r.Abs - ((long)l.AwcAbs + dch.Off); Array.Copy(rep, 0, spliced, rel, rep.Length);
@@ -567,7 +780,8 @@ static class Program {
           var p1 = new List<int>(); var p2 = new List<int>(); string e1, e2; var po = Awc.Packets(orig, 0, orig.Length, p1, out e1); var ps = Awc.Packets(spliced, 0, spliced.Length, p2, out e2);
           bool pktEq = po != null && ps != null && po.Count == ps.Count && p1.SequenceEqual(p2) && po.Zip(ps, (a, b) => a.Length == b.Length).All(x => x);
           string fo = Path.Combine(C.Tmp, tg + "-o.ogg"), fsp = Path.Combine(C.Tmp, tg + "-s.ogg"), ro = Path.Combine(C.Tmp, tg + "-o.raw"), rs = Path.Combine(C.Tmp, tg + "-s.raw"), rc = Path.Combine(C.Tmp, tg + "-c.raw");
-          string wav = Path.Combine(C.Wavs, "lucia_" + l.AwcAbs.ToString("x") + "_" + l.LineId.ToString("x8") + ".wav");
+          string id = VoiceId(l);
+          string wav = Path.Combine(C.Wavs, id + ".wav");
           double dur = 0, pk = 0, aS = 0, aL = 0, aC = 0, cC = 0, cL = 0; int dec = 0; bool okLine = false;
           try {
             Au.WriteOgg(po, fo); Au.WriteOgg(ps, fsp);
@@ -581,13 +795,19 @@ static class Program {
               pk = Au.Peak(xs, smp); aS = Au.Db(Au.Rms(xs, act, smp)); aL = Au.Db(Au.Rms(xo, act, smp)); aC = Au.Db(Au.Rms(xcg, act, smp));
               cC = Au.Corr(xs, xcg, smp); cL = Au.Corr(xs, xo, smp);
               okLine = lenEq && pktEq && dec == smp && pk <= 0.85 && (Math.Abs(aS - aL) <= 1.0 || (aS - aL < 0 && aS - aL > -8 && pk >= 0.70)) && cC >= 0.5 && cC > Math.Abs(cL) + 0.2;
+              if (okLine && index != null) {
+                string packed = Path.Combine(listen, id + ".wav");
+                Au.WriteListeningWav(packed, xs);
+                index.WriteLine(string.Join("\t", id, C.Tsv == null ? "" : refs[id].Source, wav, packed));
+              }
             }
           } finally { foreach (var f in new[] { fo, fsp, ro, rs, rc }) { try { File.Delete(f); } catch { } } }
           if (okLine) pass++;
           w.WriteLine(string.Join("\t", new[] { li.ToString(), l.AwcAbs.ToString("x"), l.LineId.ToString("x8"), lenEq ? "1" : "0", pktEq ? "1" : "0", smp.ToString(), dec.ToString(), dur.ToString("F3", C.Inv), pk.ToString("F3", C.Inv),
             aS.ToString("F1", C.Inv), aL.ToString("F1", C.Inv), aC.ToString("F1", C.Inv), (aS - aL).ToString("F2", C.Inv), cC.ToString("F3", C.Inv), cL.ToString("F3", C.Inv), okLine ? "1" : "0", note }));
         } }
-      L("SAMPLE " + pass + "/" + idx.Count + " pass (len equal, packet lengths equal, decoded samples == format samples, peak <= 0.85 after the codec, active level within 1 dB of Lucia or lower only because the 0.79 peak cap bit (decoded peak >= 0.70, cut < 8 dB), corr vs converted >= 0.5 and > |corr vs Lucia| + 0.2); details " + report);
+      L("SAMPLE " + pass + "/" + idx.Count + " pass (len equal, packet lengths equal, decoded samples == format samples, peak <= 0.85 after the codec, active level within 1 dB of original or lower only because the 0.79 peak cap bit (decoded peak >= 0.70, cut < 8 dB), corr vs converted >= 0.5 and > |corr vs original| + 0.2); details " + report);
+      if (listen != null) L("LISTEN wrote " + pass + " decoded replacements to " + listen);
       if (pass != idx.Count) bad++;
     }
     L(string.Format(C.Inv, "VERIFY done in {0:F1}s; {1}", total.Elapsed.TotalSeconds, bad == 0 ? "ALL CHECKS PASS" : bad + " check group(s) failed"));

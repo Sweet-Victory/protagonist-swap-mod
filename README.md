@@ -147,6 +147,10 @@ A save made as another character keeps that character's clothes as the protagoni
 
 Send `protagonist-swap.log` (next to the mod file): it says which version loaded and from where, whether the mod found the game and placed its hooks, and every switch and dress. For the voice, also send `vicki-voice.log`.
 
+## Make a dialogue pack
+
+The [voice pack guide](source/docs/VOICE-AUTHORING.md) walks through an offline example, finding the right lines, recording a replacement, building a pack and checking the decoded result. The [builder](source/voice-pack-tools/buildpack/) works with separate Lucia and Jason projects. Playing these custom packs requires a compatible runtime such as [#83](https://github.com/Sweet-Victory/protagonist-swap-mod/pull/83).
+
 ## Licence, source and credits
 
 The code is GPL-3.0-or-later (see `LICENSE`). The complete source is in `source\`. The licence covers the code only; it gives no rights to any game audio or voices.
