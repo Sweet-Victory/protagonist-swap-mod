@@ -1,5 +1,17 @@
 # Protagonist Swap Mod — 3.1.1
 
+## BodyMix Lite 2.7.8.7 (optional native bridge)
+
+This integration retains Protagonist Swap 3.1.1's upstream compatibility fixes and adds BodyMix's Darner Native / LMB appearance, independent voice routing, guarded live model swap, mission outfit handling, and Clean Body for Mandy and Vicki. The optional C++ game-thread bridge is built with the Cargo feature `bodymix`; the default build does not require ViceHook or a C++ toolchain. With the feature on, the default menu key is PageDown; existing explicit key choices are preserved. Without it, the upstream default remains PageUp.
+
+Build the full bridge from `source` with Windows x64 GNU Rust, MinGW-w64 C++17 and `VICEHOOK_SDK` pointing to the compatible ViceHook 0.29.2 SDK folder (containing `inc`):
+
+```powershell
+cargo build --release --features bodymix
+```
+
+The DLL and optional external voice packs are not included. For installation, caveats, original tattoo removal and test results, see [BODYMIX-INTEGRATED.md](BODYMIX-INTEGRATED.md). The merged build has been compiled and tested offline; live testing of this merged build, other runners, and cross-restart tattoo persistence is still pending. Keep a separate manual save.
+
 Play the game with **any story character in place of Lucia or Jason**: their own face, body, hair and outfits, with the protagonist's moves, phone, missions and cutscenes unchanged.
 
 **New in 3.1.1: fixes for the reports since 3.0.**

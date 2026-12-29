@@ -181,6 +181,9 @@ fn miss(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, o: u64, n: u64, range: O
 
 /// Read statistics per archive, and the one-time FIRST line.
 fn account(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, a: Arch, o: u64, n: u64) {
+    if hook==1 {
+        match a { Arch::Story=>count_native(1), Arch::Audio=>count_native(2), Arch::Other=>{} }
+    }
     match a {
         Arch::Story => st.story_read(o, n),
         Arch::Audio => {
@@ -298,6 +301,28 @@ unsafe fn finish(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, buf: *mut u8, r
         let r = *id.get_or_insert_with(|| win::file_id(h));
         account(ctx, hook, st, h, arch_of(ctx, &r), o, n);
     }
+    // FX live in a different archive. Never infer file identity from offset alone.
+    if std::ptr::eq(crate::voice::CTX.load(Acquire) as *const Ctx,ctx) {
+        if let Some(fx)=crate::voice::VICKI_FX.get() {
+            if let Some(i)=splice::first_overlap(&fx.ranges,fx.last_end,o,n) {
+                let r=*id.get_or_insert_with(||win::file_id(h));
+                if matches!(r,Ok(f) if Some(f)==ctx.audio_id) {
+                    if buf.is_null() || (check_sync && !ctx.cfg.splice_async && win::is_synchronous(h)!=Some(true))
+                        || !crate::voice::active_ctx().is_some_and(|c|std::ptr::eq(c,ctx)) {return;}
+                    let bytes=std::slice::from_raw_parts_mut(buf,n as usize);
+                    let opts=splice::Cfg{verify:true,partial:ctx.cfg.partial};
+                    splice::apply(&fx.ranges,fx.blob,i,o,bytes,crate::voice::STATE.load(Acquire),opts,|e|{
+                        if let Event::Splice{written:true,lo,hi,..}=e {
+                            stats::VICKI_FX_WRITES.fetch_add(1,Relaxed);
+                            stats::SPLICES.fetch_add(1,Relaxed);
+                            stats::SPLICE_BYTES.fetch_add(hi-lo,Relaxed);
+                        }
+                    });
+                    return;
+                }
+            }
+        }
+    }
     let Some(p) = ctx.pack.as_ref() else { return };
     let Some(i) = splice::first_overlap(&p.ranges, p.last_end, o, n) else {
         // The bytes asked for overlapped a range but fewer arrived.
@@ -338,7 +363,7 @@ unsafe fn finish(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, buf: *mut u8, r
     }
     // PRIVATE build: the gate again, right at the splice decision (it may have gone off while
     // this read was in the original).
-    if !crate::voice::gate_on() {
+    if !crate::voice::active_ctx().is_some_and(|current| std::ptr::eq(current, ctx)) {
         return;
     }
     let state = crate::voice::STATE.load(Acquire);
@@ -350,6 +375,7 @@ unsafe fn finish(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, buf: *mut u8, r
                 stats::SPLICES.fetch_add(1, Relaxed);
                 stats::SPLICE_BYTES.fetch_add(hi - lo, Relaxed);
                 st.spliced.fetch_add(1, Relaxed);
+                if hook==1 {count_native(3);}
                 if in_cut(ctx, lo, hi - lo) {
                     stats::CUT_SPLICES.fetch_add(1, Relaxed);
                 }
@@ -426,7 +452,7 @@ unsafe extern "system" fn h2(fh: HANDLE, ev: HANDLE, apc: *mut u8, apc_ctx: *mut
         return real(fh, ev, apc, apc_ctx, iosb, buf, len, byte_off, key);
     }
     // PRIVATE build: the gate off, the read passes through untouched (as with no voice mod).
-    let ctx = if crate::voice::gate_on() { crate::voice::ctx().filter(|c| c.pack.is_some() || c.cfg.log_reads) } else { None };
+    let ctx = crate::voice::active_ctx();
     // Phase 0 log build: with the gate off, reads inside cut_window are still observed (log
     // only; nothing spliced, not counted in STATS).
     let cut = if ctx.is_none() { crate::voice::ctx().filter(|c| c.cfg.cut_window.is_some()) } else { None };
@@ -535,12 +561,12 @@ unsafe extern "system" fn h1(h: HANDLE, buf: *mut u8, len: u32, nread: *mut u32,
         // only (never REAL_H1, which may be that re-hook: an endless loop).
         stats::REENTERED.fetch_add(1, Relaxed);
         let first = REAL_H1_FIRST.load(Acquire);
-        let real: ReadFileFn = std::mem::transmute(if first != 0 { first } else { REAL_H1.load(Acquire) });
+        let real: ReadFileFn = std::mem::transmute(selected_h1_real(if first != 0 { first } else { REAL_H1.load(Acquire) }));
         return real(h, buf, len, nread, ov);
     }
-    let real: ReadFileFn = std::mem::transmute(REAL_H1.load(Acquire));
+    let real: ReadFileFn = std::mem::transmute(selected_h1_real(REAL_H1.load(Acquire)));
     // PRIVATE build: the gate off, the read passes through untouched (as with no voice mod).
-    let ctx = if crate::voice::gate_on() { crate::voice::ctx().filter(|c| c.pack.is_some() || c.cfg.log_reads) } else { None };
+    let ctx = crate::voice::active_ctx();
     // Phase 0 log build: the gate off, cut_window reads are still observed (log only).
     let cut = if ctx.is_none() { crate::voice::ctx().filter(|c| c.cfg.cut_window.is_some()) } else { None };
     let pre = if (ctx.is_some() || cut.is_some()) && ov.is_null() { file_pos(h) } else { None };
@@ -837,20 +863,187 @@ fn self_ref(addr: usize) -> String {
     win::describe(addr)
 }
 
-/// H2: vodka.exe's import of ntdll!NtReadFile (at load).
+// Native has two ordinary ReadFile imports. Route only the stock Windows
+// implementation through H1. Do not reuse Classic game offsets or its watchdog.
+thread_local! { static NATIVE_SOURCE: Cell<Option<usize>> = const { Cell::new(None) }; }
+static NATIVE_STATS: [[AtomicU64;4];2] = [const { [const {AtomicU64::new(0)};4] };2];
+static NATIVE_REAL:[AtomicUsize;2]=[const{AtomicUsize::new(0)};2];
+fn native_source_name(i:usize)->String{
+    let base=if i==0{(unsafe{GetModuleHandleW(std::ptr::null())}) as usize}else{super::READER.get().map_or(0,|r|r.base)};
+    if base==0{return format!("native source {i}");}
+    win::module_path(base as _).file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||format!("native source {i}"))
+}
+fn selected_h1_real(default:usize)->usize{
+    NATIVE_SOURCE.with(|s|s.get().map_or(default,|i|{
+        let real=NATIVE_REAL[i].load(Acquire);
+        if real!=0{real}else{default}
+    }))
+}
+fn allowed_native_reader(before:usize,stock:usize,alternate:usize,lmb:bool)->bool{
+    before!=0&&(before==stock || (lmb&&alternate!=0&&before==alternate))
+}
+
+fn count_native(column:usize) {
+    NATIVE_SOURCE.with(|src|if let Some(i)=src.get(){NATIVE_STATS[i][column].fetch_add(1,Relaxed);});
+}
+
+// Darner Native system/files.rs keeps the destination alive across one
+// ReadFile + blocking GetOverlappedResult pair on the same worker. Only
+// consume that exact pair. No polling, extra wait, or delayed buffer writes.
+#[derive(Clone,Copy)]
+struct NativeRequest {
+    file: HANDLE, ov: *const OVERLAPPED, event: HANDLE, offset: u64,
+    buf: *mut u8, len: u32, route: u8,
+}
+thread_local! { static REQUEST: Cell<Option<NativeRequest>> = const { Cell::new(None) }; }
+static COMPLETION_ON: AtomicBool=AtomicBool::new(false);
+static ASYNC: [AtomicU64;5]=[const {AtomicU64::new(0)};5];
+
+unsafe fn native_offset(ov:*const OVERLAPPED)->u64 {
+    let o=(*ov).Anonymous.Anonymous;
+    ((o.OffsetHigh as u64)<<32)|o.Offset as u64
+}
+
+unsafe fn submit_native(h:HANDLE,buf:*mut u8,len:u32,ov:*mut OVERLAPPED)->BOOL {
+    let off=native_offset(ov);
+    let event=(*ov).hEvent;
+    let route=super::GATE.load(Acquire);
+    let read:ReadFileFn=std::mem::transmute(if NATIVE_REAL[1].load(Acquire)!=0{NATIVE_REAL[1].load(Acquire)}else{REAL_H1.load(Acquire)});
+    let result=read(h,buf,len,std::ptr::null_mut(),ov);
+    let err=GetLastError();
+    if result!=0||err==ERROR_IO_PENDING {
+        ASYNC[0].fetch_add(1,Relaxed);
+        if result==0 { ASYNC[1].fetch_add(1,Relaxed); }
+        REQUEST.with(|s|s.set(Some(NativeRequest{file:h,ov,event,offset:off,buf,len,route})));
+    }
+    SetLastError(err);
+    result
+}
+
+unsafe extern "system" fn native_complete(h:HANDLE,ov:*const OVERLAPPED,n:*mut u32,wait:BOOL)->BOOL {
+    let pending=REQUEST.with(Cell::take);
+    let ok=windows_sys::Win32::System::IO::GetOverlappedResult(h,ov,n,wait);
+    let err=GetLastError();
+    if let Some(q)=pending {
+        if ok!=0 && wait!=0 && !n.is_null() && h==q.file && ov==q.ov &&
+            (*ov).hEvent==q.event && native_offset(ov)==q.offset &&
+            (*ov).Internal==0 && (*ov).InternalHigh==*n as usize &&
+            *n>0 && *n<=q.len && q.route==super::GATE.load(Acquire) {
+            ASYNC[2].fetch_add(1,Relaxed);
+            if let Some(ctx)=super::active_ctx(){
+                let bytes=*n as u64;
+                let story=ctx.pack.as_ref().is_some_and(|p|splice::first_overlap(&p.ranges,p.last_end,q.offset,bytes).is_some());
+                let fx=super::VICKI_FX.get().is_some_and(|p|splice::first_overlap(&p.ranges,p.last_end,q.offset,bytes).is_some());
+                if story||fx {
+                    ASYNC[3].fetch_add(1,Relaxed);
+                    let identity=win::file_id(h);
+                    if !matches!(arch_of(ctx,&identity),Arch::Other) {
+                        stats::H1.calls.fetch_add(1,Relaxed);
+                        NATIVE_SOURCE.with(|s|{
+                            let prev=s.replace(Some(1));
+                            finish(ctx,1,&stats::H1,h,q.buf,q.len as u64,q.offset,bytes,Some(identity),false,false);
+                            s.set(prev);
+                        });
+                    }else{ASYNC[4].fetch_add(1,Relaxed);}
+                }
+            }
+        }
+    }
+    SetLastError(err);
+    ok
+}
+unsafe extern "system" fn native_read<const I:usize>(h:HANDLE,buf:*mut u8,len:u32,n:*mut u32,ov:*mut OVERLAPPED)->BOOL {
+    NATIVE_STATS[I][0].fetch_add(1,Relaxed);
+    if I==1 && COMPLETION_ON.load(Acquire) {
+        REQUEST.with(|s|s.set(None));
+        if !ov.is_null() && n.is_null() && !buf.is_null() && len!=0 &&
+            !(*ov).hEvent.is_null() && (*ov).hEvent as usize & 1 == 0 {
+            return submit_native(h,buf,len,ov);
+        }
+    }
+    NATIVE_SOURCE.with(|src|{
+        let old=src.replace(Some(I));
+        let result=h1(h,buf,len,n,ov);
+        src.set(old);
+        result
+    })
+}
+pub fn native_summary() {
+    let [submitted,pending,completed,candidates,unrelated]=ASYNC.each_ref().map(|x| x.load(Relaxed));
+    logring::text(format!("NATIVE ASYNC submitted={submitted} pending={pending} completed={completed} candidates={candidates} unrelated={unrelated}"));
+    for i in 0..NATIVE_STATS.len() { let name=native_source_name(i);
+        let s=&NATIVE_STATS[i];
+        logring::text(format!("NATIVE {name} ReadFile calls={} story={} audio={} story_splices={}",
+            s[0].load(Relaxed),s[1].load(Relaxed),s[2].load(Relaxed),s[3].load(Relaxed)));
+    }
+}
+
+pub fn install_native_reads() {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    let Some(r)=super::READER.get().filter(|r|r.native) else{return};
+    let exe=unsafe{GetModuleHandleW(std::ptr::null())} as usize;
+    let kernel=unsafe{GetModuleHandleW(win::wide("kernel32.dll").as_ptr())};
+    let Some(read)= (unsafe{GetProcAddress(kernel,b"ReadFile\0".as_ptr())}) else{return};
+    let real=read as *const () as usize;
+    let lmb=crate::lmb_native_image(exe);
+    let kernelbase=unsafe{GetModuleHandleW(win::wide("KernelBase.dll").as_ptr())};
+    let alternate=if kernelbase.is_null(){0}else{unsafe{GetProcAddress(kernelbase,b"ReadFile\0".as_ptr())}.map_or(0,|p|p as usize)};
+    REAL_H1_FIRST.store(real,Release);
+    REAL_H1.store(real,Release);
+    let Some(completion)=(unsafe{GetProcAddress(kernel,b"GetOverlappedResult\0".as_ptr())}) else{return};
+    for (base,dll,name,original,entry,source) in [
+        (r.base,"kernel32.dll","GetOverlappedResult",completion as *const () as usize,native_complete as *const () as usize,1),
+        (exe,"api-ms-win-core-file-l1-1-0.dll","ReadFile",real,native_read::<0> as *const () as usize,0),
+        (r.base,"kernel32.dll","ReadFile",real,native_read::<1> as *const () as usize,1),
+    ]{
+        let status=(|| -> Result<(),&'static str>{
+            if base==0{return Err("module unavailable");}
+            let (lo,hi)=win::image_range(base).ok_or("image unavailable")?;
+            let slot=win::import_slot(base,dll,name).ok_or("import absent")?;
+            if slot<lo||slot>hi.saturating_sub(8)||slot%8!=0{return Err("invalid import");}
+            let before=read_slot(slot).ok_or("unreadable import")?;
+            // The API-set import can resolve to KernelBase rather than the
+            // kernel32 thunk. Never chain arbitrary third-party detours.
+            let compatible=if name=="ReadFile"{allowed_native_reader(before,original,alternate,lmb)}else{before==original};
+            if !compatible{
+                logring::text(format!("Native {name} {} actual={} expected={} alternate={}",native_source_name(source),self_ref(before),self_ref(original),self_ref(alternate)));
+                return Err("nonstandard reader left untouched");
+            }
+            if name=="ReadFile"{NATIVE_REAL[source].store(before,Release);}
+            // Native imports are fully resolved. Restore their original page permissions.
+            unsafe {
+                let mut old=0;
+                if VirtualProtect(slot as _,8,PAGE_READWRITE,&mut old)==0{return Err("import not writable");}
+                let changed=AtomicUsize::from_ptr(slot as *mut usize).compare_exchange(before,entry,SeqCst,SeqCst);
+                let mut ignored=0;
+                if VirtualProtect(slot as _,8,old,&mut ignored)==0{return Err("page restore failed");}
+                changed.map_err(|_|"reader changed")?;
+            }
+            Ok(())
+        })();
+        if name=="GetOverlappedResult"&&status.is_ok(){COMPLETION_ON.store(true,Release);}
+        let line=format!("BodyMix Lite 2.7.1 Native {name} {}: {}",native_source_name(source),status.err().unwrap_or("installed"));
+        crate::log(&line);logring::text(line);
+    }
+}
+
+/// Both packs use the same validated reader.
 pub fn install_h2() {
-    let host = crate::import_host();
-    let Some(slot) = win::import_slot(host, "ntdll.dll", "NtReadFile") else {
-        logring::text("HOOK H2 FAIL import slot not found");
-        return;
+    let Some(&super::Reader{base:host,slot,native})=super::READER.get() else {
+        logring::text("HOOK H2 FAIL no supported reader");return;
     };
     let Some(before) = read_slot(slot) else {
         logring::text(format!("HOOK H2 FAIL slot 0x{slot:x} unreadable"));
         return;
     };
     let ours = h2 as *const () as usize;
+    if before==0 || before==ours { logring::text("HOOK H2 invalid reader");return; }
     REAL_H2.store(before, SeqCst);
     let ok = unsafe { swap_slot(slot, before, ours) };
+    let source=if native { win::module_path(host as _).file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||"native runtime".into()) } else {"host exe".into()};
+    let status=format!("BodyMix Lite 2.7.1 voice reader={source} H2 installed={ok}");
+    crate::log(&status);
+    logring::text(status);
     logring::text(format!(
         "HOOK H2 NtReadFile slot 0x{slot:x} (host+0x{:x}) before 0x{before:x} ({}) after 0x{ours:x} ({}) {}",
         slot - host,
@@ -1028,6 +1221,91 @@ mod tests {
         1
     }
 
+    // Run in its own test process: the voice contexts are process globals.
+    #[test]
+    #[ignore]
+    fn native_pack_readback() {
+        use crate::voice as v;
+        use std::io::Read;
+        let path=std::path::PathBuf::from(std::env::var_os("VV_PACK").unwrap());
+        let route=if path.ends_with("mandy-voice.pack"){3}else{2};
+        let data=win::load_pack(&path,false).unwrap();
+        let (story,_)=v::split_vicki(data).unwrap();
+        let p=v::pack::Pack::parse(story).unwrap();
+        p.check_blob().unwrap();
+        let mut file=std::fs::File::open(std::env::var_os("VV_ARCHIVE").unwrap()).unwrap();
+        let handle=file.as_raw_handle() as HANDLE;
+        let count=p.lines.len();
+        let cfg=v::ini::Cfg::default();
+        let ctx=Box::new(Ctx{
+            cfg,pack:Some(p),story_id:Some(win::file_id(handle).unwrap()),audio_id:None,
+            line_hits:(0..count).map(|_|AtomicU32::new(0)).collect(),
+            line_bits:(0..count.div_ceil(64)).map(|_|AtomicU64::new(0)).collect(),
+            dec_written:(0..3).map(|_|AtomicU32::new(0)).collect(),
+        });
+        v::slot(route).unwrap().store(Box::into_raw(ctx),SeqCst);
+        v::STATE.store(splice::ARMED,SeqCst);
+        v::GATE.store(route,SeqCst);
+        let read=unsafe{proc("kernel32.dll",b"ReadFile\0")};
+        assert_ne!(read,0);
+        REAL_H1.store(read,SeqCst);
+        let p=v::active_ctx().unwrap().pack.as_ref().unwrap();
+        for index in [0,p.ranges.len()/2,p.ranges.len()-1] {
+            let r=&p.ranges[index];
+            let pos=r.data_off16 as usize*16;
+            let expected=&p.blob[pos..pos+r.len as usize];
+            let mut original=vec![0u8;r.len as usize];
+            file.seek(SeekFrom::Start(r.abs)).unwrap();
+            file.read_exact(&mut original).unwrap();
+            assert_ne!(original,expected);
+            for read in [native_read::<0> as ReadFileFn,native_read::<1> as ReadFileFn] {
+                let mut got=vec![0u8;r.len as usize];
+                let mut n=0;
+                file.seek(SeekFrom::Start(r.abs)).unwrap();
+                assert_ne!(unsafe{read(handle,got.as_mut_ptr(),r.len,&mut n,std::ptr::null_mut())},0);
+                assert_eq!(n,r.len);
+                assert!(got==expected,"replacement mismatch at {}",r.abs);
+            }
+        }
+        for counters in &NATIVE_STATS {assert_eq!(counters[3].load(Relaxed),3);}
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        let async_file=std::fs::OpenOptions::new().read(true).custom_flags(0x40000000)
+            .open(std::env::var_os("VV_ARCHIVE").unwrap()).unwrap();
+        let fh=async_file.as_raw_handle() as HANDLE;
+        let ev=unsafe{CreateEventW(std::ptr::null(),0,0,std::ptr::null())};
+        assert!(!ev.is_null());
+        COMPLETION_ON.store(true,SeqCst);
+        for (idx,changed) in [(0,false),(p.ranges.len()/2,false),(p.ranges.len()-1,false),(0,true)] {
+            let r=&p.ranges[idx];
+            let start=r.data_off16 as usize*16;
+            let expected=&p.blob[start..start+r.len as usize];
+            let mut got=vec![0u8;r.len as usize];
+            let mut before=vec![0u8;r.len as usize];
+            file.seek(SeekFrom::Start(r.abs)).unwrap();
+            file.read_exact(&mut before).unwrap();
+            let mut ov:OVERLAPPED=unsafe{std::mem::zeroed()};
+            ov.hEvent=ev;
+            ov.Anonymous.Anonymous.Offset=r.abs as u32;
+            ov.Anonymous.Anonymous.OffsetHigh=(r.abs>>32) as u32;
+            let mut n=0;
+            unsafe{
+                let ok=native_read::<1>(fh,got.as_mut_ptr(),r.len,std::ptr::null_mut(),&mut ov);
+                assert!(ok!=0||GetLastError()==ERROR_IO_PENDING);
+                if changed {v::GATE.store(0,SeqCst);}
+                assert_ne!(native_complete(fh,&ov,&mut n,1),0);
+                v::GATE.store(route,SeqCst);
+            }
+            assert_eq!(n,r.len);
+            if changed {assert!(got==before);} else {assert!(got==expected,"async mismatch at {}",r.abs);}
+            assert!(REQUEST.with(|s|s.get().is_none()));
+        }
+        unsafe{windows_sys::Win32::Foundation::CloseHandle(ev);}
+        assert_eq!(NATIVE_STATS[1][3].load(Relaxed),6);
+        eprintln!("async verified=3 switched_passthrough=1 pending={}",ASYNC[1].load(Relaxed));
+        eprintln!("route={route} verified 3 real archive ranges through each Native reader");
+    }
+
     #[test]
     fn hooks_on_real_files() {
         let dir = std::env::temp_dir().join(format!("vv-hooktest-{}", std::process::id()));
@@ -1063,7 +1341,7 @@ mod tests {
         crate::voice::CTX.store(Box::into_raw(ctx), SeqCst);
         crate::voice::STATE.store(crate::voice::splice::ARMED, SeqCst);
         // PRIVATE build: the user's gate on (the gate-off case is at the end).
-        crate::voice::GATE.store(true, SeqCst);
+        crate::voice::GATE.store(2, SeqCst);
         unsafe {
             REAL_H1.store(proc("kernel32.dll", b"ReadFile\0"), SeqCst);
             REAL_H2.store(proc("ntdll.dll", b"NtReadFile\0"), SeqCst);
@@ -1078,6 +1356,19 @@ mod tests {
         let ok = unsafe { h1(ha, buf.as_mut_ptr(), 0x300, &mut n, std::ptr::null_mut()) };
         assert!(ok != 0 && n == 0x300);
         assert_eq!(buf, &expected[0x2F00..0x3200], "H1 file pointer");
+
+        // Both Native entry points must perform a real splice on the test
+        // archive and pass through a different file at the very same offset.
+        for (i,read) in [native_read::<0> as ReadFileFn,native_read::<1> as ReadFileFn].into_iter().enumerate() {
+            let before=NATIVE_STATS[i][3].load(Relaxed);
+            fa.seek(SeekFrom::Start(0x2F00)).unwrap();
+            assert_ne!(unsafe{read(ha,buf.as_mut_ptr(),0x300,&mut n,std::ptr::null_mut())},0);
+            assert_eq!(buf,&expected[0x2F00..0x3200]);
+            fb.seek(SeekFrom::Start(0x2F00)).unwrap();
+            assert_ne!(unsafe{read(hb,buf.as_mut_ptr(),0x300,&mut n,std::ptr::null_mut())},0);
+            assert_eq!(buf,&archive[0x2F00..0x3200]);
+            assert!(NATIVE_STATS[i][3].load(Relaxed)>before);
+        }
 
         // H1, OVERLAPPED offset, partial overlap (the range's tail).
         let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -1212,7 +1503,7 @@ mod tests {
 
         // PRIVATE build: the gate off with splicing ARMED: H1 and H2 pass every read through
         // untouched and do not even count it (as with no voice mod).
-        crate::voice::GATE.store(false, SeqCst);
+        crate::voice::GATE.store(0, SeqCst);
         let (c1, c2) = (stats::H1.calls.load(SeqCst), stats::H2.calls.load(SeqCst));
         let s0 = stats::SPLICES.load(SeqCst);
         fa.seek(SeekFrom::Start(0x2F00)).unwrap();
@@ -1229,11 +1520,55 @@ mod tests {
         assert_eq!((stats::H1.calls.load(SeqCst), stats::H2.calls.load(SeqCst)), (c1, c2), "gate off: not even counted");
         assert_eq!(stats::SPLICES.load(SeqCst), s0);
         // On again: spliced again.
-        crate::voice::GATE.store(true, SeqCst);
+        crate::voice::GATE.store(2, SeqCst);
         let mut buf = vec![0u8; 0x200];
         unsafe { h2(ha, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut iosb, buf.as_mut_ptr(), 0x200, &off, std::ptr::null()) };
         assert_eq!(buf, &expected[0x2F80..0x3180], "gate on again: spliced");
-        crate::voice::GATE.store(false, SeqCst);
+        crate::voice::GATE.store(0, SeqCst);
+
+        // Switch without restarting. An absent Mandy pack must not use Vicki.
+        crate::voice::GATE.store(3, SeqCst);
+        let read_voice = || {
+            let mut status = Iosb { status: 0, information: 0 };
+            let mut data = vec![0u8; 0x200];
+            unsafe { h2(ha, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut status, data.as_mut_ptr(), 0x200, &off, std::ptr::null()) };
+            data
+        };
+        assert_eq!(read_voice(), &archive[0x2F80..0x3180]);
+        let mut other = vec![RangeIn { abs: 0x3000, orig: archive[0x3000..0x3100].to_vec(), repl: repl.clone(), line_id: 0x12345678 }];
+        other[0].repl.fill(0x42);
+        let mut original = archive[0x2F80..0x3180].to_vec();
+        original[0x80..0x180].fill(0x42);
+        let other_pack = crate::voice::pack::Pack::parse(leak(pack(archive.len() as u64, &[(0, 16, crate::voice::crc::crc32(&archive[..16]))], &other, &[]))).unwrap();
+        let other_ctx = Box::new(Ctx {
+            cfg: crate::voice::ini::Cfg::default(),
+            pack: Some(other_pack),
+            story_id: Some(story_id), audio_id: Some(audio_id),
+            line_hits: vec![AtomicU32::new(0)].into_boxed_slice(),
+            line_bits: vec![AtomicU64::new(0)].into_boxed_slice(),
+            dec_written: (0..3).map(|_| AtomicU32::new(0)).collect(),
+        });
+        crate::voice::MANDY_CTX.store(Box::into_raw(other_ctx), SeqCst);
+        let read_fx = || {
+            let mut status = Iosb { status: 0, information: 0 };
+            let mut data = vec![0u8; 0x200];
+            unsafe { h2(hb, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut status, data.as_mut_ptr(), 0x200, &off, std::ptr::null()) };
+            data
+        };
+        let fx_pack=crate::voice::pack::Pack::parse(leak(pack(archive.len() as u64, &[(0,16,crate::voice::crc::crc32(&archive[..16]))], &other, &[]))).unwrap();
+        assert!(crate::voice::VICKI_FX.set(fx_pack).is_ok());
+        assert_eq!(read_fx(),&archive[0x2F80..0x3180], "Mandy leaves Vicki FX alone");
+        crate::voice::GATE.store(2,SeqCst);
+        assert_eq!(read_fx(),original,"Vicki FX on audio archive");
+        assert_eq!(read_voice(), &expected[0x2F80..0x3180],"same offset in story uses dialogue");
+        crate::voice::GATE.store(0,SeqCst);
+        assert_eq!(read_fx(), &archive[0x2F80..0x3180],"off leaves audio alone");
+        crate::voice::GATE.store(3,SeqCst);
+        assert_eq!(read_voice(), original);
+        crate::voice::GATE.store(2, SeqCst);
+        assert_eq!(read_voice(), &expected[0x2F80..0x3180]);
+        crate::voice::GATE.store(0, SeqCst);
+        crate::voice::MANDY_CTX.store(std::ptr::null_mut(), SeqCst);
 
         // ---- Phase 0 log build: cut_window reads observed, gate on or off; nothing changes ----
         let p2 = crate::voice::pack::Pack::parse(leak(pack(archive.len() as u64, &[(0, 16, crate::voice::crc::crc32(&archive[..16]))], &ranges, &[]))).unwrap();
@@ -1293,18 +1628,27 @@ mod tests {
         assert_eq!(c(0, |s| &s.pending) + c(0, |s| &s.async_), a0 + 1);
         drop(fo);
         // Gate on: spliced exactly as before, counted as gate_on and as a cutscene splice.
-        crate::voice::GATE.store(true, SeqCst);
+        crate::voice::GATE.store(2, SeqCst);
         let (gon, cs0) = (c(1, |s| &s.gate_on), stats::CUT_SPLICES.load(SeqCst));
         let off: i64 = 0x2F80;
         let mut buf = vec![0u8; 0x200];
         unsafe { h2(ha, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut iosb, buf.as_mut_ptr(), 0x200, &off, std::ptr::null()) };
         assert_eq!(buf, &expected[0x2F80..0x3180], "cut, gate on: spliced as before");
         assert_eq!((c(1, |s| &s.gate_on), stats::CUT_SPLICES.load(SeqCst)), (gon + 1, cs0 + 1));
-        crate::voice::GATE.store(false, SeqCst);
+        crate::voice::GATE.store(0, SeqCst);
         assert!(stats::cut_lines(1)[1].starts_with("CUTSTATS t=1s H2 reads="));
 
         crate::voice::STATE.store(crate::voice::splice::OFF, SeqCst);
         drop((fa, fb));
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn native_reader_requires_stock_or_verified_lmb_api_set(){
+    assert!(allowed_native_reader(10,10,20,false));
+    assert!(!allowed_native_reader(20,10,20,false));
+    assert!(allowed_native_reader(20,10,20,true));
+    assert!(!allowed_native_reader(30,10,20,true));
+    assert!(!allowed_native_reader(0,0,0,true));
 }

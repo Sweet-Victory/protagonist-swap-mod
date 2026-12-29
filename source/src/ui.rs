@@ -138,11 +138,13 @@ enum Item {
     Moves(usize),
     Places,
     Mod,
-    /// PRIVATE build: Vicki's own voice on Lucia's lines.
+    /// Voice replacement for Lucia dialogue.
     Voice,
     MenuKey,
     /// The characters' own bodies, for both leads: very experimental, so last of all.
     OwnBody,
+    LiveSwap,
+    RestoreLook,
 }
 
 /// The items under a lead's "plays as": only the moves while the lead is themselves.
@@ -150,11 +152,11 @@ fn under(lead: usize) -> Vec<Item> {
     let key = settings::character(lead).key;
     if key == 0 {
         // Alpha 2.1: a lead as themselves can still fight like the other lead.
-        return vec![Item::Moves(lead)];
+        return if lead == 0 { vec![Item::Moves(lead), Item::Voice] } else { vec![Item::Moves(lead)] };
     }
     let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead), Item::Moves(lead)];
-    // PRIVATE build: the voice toggle lives in Lucia's card, and only while she plays as Vicki.
-    if lead == 0 && settings::character(0).id == "vicki" {
+    // Manual voice choices are independent of Lucia's appearance.
+    if lead == 0 {
         list.push(Item::Voice);
     }
     list
@@ -166,7 +168,7 @@ fn items() -> Vec<Item> {
         list.push(Item::Plays(lead));
         list.extend(under(lead));
     }
-    list.extend([Item::Places, Item::Mod, Item::MenuKey, Item::OwnBody]);
+    list.extend([Item::Places, Item::Mod, Item::MenuKey, Item::OwnBody, Item::LiveSwap, Item::RestoreLook]);
     list
 }
 
@@ -191,7 +193,7 @@ fn layout() -> (Vec<(Item, RECT)>, Vec<RECT>, i32) {
         rows.extend(under(lead).into_iter().map(|it| (it, ROW_H)));
         card(rows, &mut y);
     }
-    card(vec![(Item::Places, ROW_H), (Item::Mod, ROW_H), (Item::MenuKey, ROW_H), (Item::OwnBody, ROW_H)], &mut y);
+    card(vec![(Item::Places, ROW_H), (Item::Mod, ROW_H), (Item::MenuKey, ROW_H), (Item::OwnBody, ROW_H), (Item::LiveSwap, ROW_H), (Item::RestoreLook, ROW_H)], &mut y);
     (places, cards, y + FOOT_H)
 }
 
@@ -310,8 +312,8 @@ fn item_text(item: Item) -> (&'static str, String) {
             let look = if n == 0 { settings::look(lead) } else { settings::look(lead).min(n - 1) };
             ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
         }
-        Item::Wardrobe(lead) if settings::body_theirs(lead) => ("Wardrobe", "Not used".into()),
-        Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
+        Item::Wardrobe(lead) if settings::body_theirs(lead) && !settings::supports_live(lead) => ("Wardrobe", "Not used".into()),
+        Item::Wardrobe(lead) => (if settings::supports_live(lead) {"Live Wardrobe"} else {"Wardrobe"}, on_off(settings::wardrobe(lead) != Wardrobe::Off)),
         Item::Moves(lead) => (
             "Moves",
             match settings::moves(lead) {
@@ -322,8 +324,10 @@ fn item_text(item: Item) -> (&'static str, String) {
         ),
         Item::Places => ("Swap places", on_off(settings::swap_places())),
         Item::Mod => ("Mod", on_off(!settings::restore())),
-        Item::Voice => ("Vicki voice", on_off(settings::voice())),
+        Item::Voice => ("Voice", if settings::voice() { settings::voice_label() } else { "Lucia" }.into()),
         Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
+        Item::RestoreLook => ("Restore Last Look", crate::live_swap::look_label().into()),
+        Item::LiveSwap => ("Live Model Swap", crate::live_swap::label().into()),
         Item::OwnBody => ("Own body", on_off(settings::own_body())),
     }
 }
@@ -332,12 +336,15 @@ fn item_text(item: Item) -> (&'static str, String) {
 fn item_help(item: Item) -> String {
     match item {
         Item::Plays(lead) => format!("Who {} looks like, everywhere in the game", lead_name(lead)),
+        Item::Outfit(lead) if cfg!(feature="bodymix") && settings::supports_live(lead)
+            && settings::native_wardrobe() && settings::wardrobe(lead)!=Wardrobe::Off =>
+            "Choose a native preset in free roam; Live Wardrobe stays on".into(),
         Item::Outfit(lead) => match outfits(lead) {
             0 => format!("One of {}'s own outfits", short_name(lead)),
             n => format!("One of {}'s own {n} outfits", short_name(lead)),
         },
         Item::Wardrobe(lead) => {
-            if settings::body_theirs(lead) {
+            if settings::body_theirs(lead) && !settings::supports_live(lead) {
                 "Not used while Own body is on (last row)".into()
             } else if settings::wardrobe(lead) == Wardrobe::Off {
                 format!("{} stays in the outfit above", short_name(lead))
@@ -357,11 +364,17 @@ fn item_help(item: Item) -> String {
                 "The game's own one stays as they are".into()
             }
         }
-        Item::OwnBody => "Characters use their own skeleton: no wardrobe, partner scenes may break; after a load".into(),
+        Item::RestoreLook => if crate::live_swap::look_ready() { "Press Right on foot to restore the previous verified outfit for this character and preset." } else { "Requires a compatible ViceHook wardrobe SDK." }.into(),
+        Item::LiveSwap => "Pick Mandy/Vicki, close menu and stand still on dry ground. Right: manual retry. Left: cancel.".into(),
+        Item::OwnBody => "Own skeleton after loading. Mandy and Vicki support Live Wardrobe. Partner scenes may break.".into(),
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
-        // A separate voice mod beside this DLL keeps the built-in voice off, whatever the toggle says.
         Item::Voice => match crate::voice::separate_files() {
-            [] => voice_help(settings::voice(), settings::restore(), settings::character(0).id).into(),
+            [] => match settings::voice_label() {
+            "Lucia" => "Original Lucia dialogue",
+            "Auto" => voice_help(settings::voice(), settings::restore(), settings::character(0).id),
+            "Mandy" => voice_help(settings::voice(), settings::restore(), "mandy"),
+            _ => voice_help(settings::voice(), settings::restore(), "vicki"),
+        }.into(),
             others => format!("Off: a separate voice mod is in the mods folder ({})", others.join(", ")).into(),
         },
         Item::MenuKey => {
@@ -385,16 +398,16 @@ fn menu_title() -> String {
     format!("Protagonist Swap {}", crate::VERSION)
 }
 
-/// PRIVATE build: the help line of the "Vicki voice" row.
+/// Show when a voice pack is unavailable instead of promising a replacement.
 fn voice_help(on: bool, mod_off: bool, lucia: &str) -> &'static str {
-    if !on {
-        "Lucia's lines in her own voice"
-    } else if mod_off {
-        "Only while the mod is on"
-    } else if lucia != "vicki" {
-        "Only while Lucia plays as Vicki"
-    } else {
-        "Vicki's voice on Lucia's lines; lines already heard after a load"
+    if !on { return "Lucia's lines in her own voice"; }
+    if mod_off { return "Only while the mod is on"; }
+    match lucia {
+        "mandy" if crate::voice::available(3) => "Mandy for covered lines, Lucia for the rest",
+        "vicki" if crate::voice::available(2) => "Vicki for covered lines, Lucia for the rest",
+        "mandy" => "Mandy pack unavailable, using Lucia",
+        "vicki" => "Vicki pack unavailable, using Lucia",
+        _ => "Original Lucia dialogue",
     }
 }
 
@@ -402,11 +415,13 @@ fn voice_help(on: bool, mod_off: bool, lucia: &str) -> &'static str {
 fn change(item: Item, step: i32) {
     match item {
         Item::Plays(lead) => {
+            if !crate::live_swap::can_pick(lead){return}
             // The lead and the main cast only; from anyone else, to the lead.
             let n = settings::quick(lead) as i32;
             let at = settings::character_index(lead) as i32;
             let to = if at >= n { 0 } else { (at + step).rem_euclid(n) };
             settings::set_character(lead, to as usize);
+            crate::live_swap::picked(lead);
             crate::log(&format!("menu: {} plays as {}", lead_name(lead), settings::character(lead).name));
         }
         Item::Outfit(lead) => {
@@ -419,8 +434,8 @@ fn change(item: Item, step: i32) {
             settings::set_look(lead, look);
             crate::log(&format!("menu: {}'s look {look}", lead_name(lead)));
         }
-        // It does nothing on a character's own body: the setting stays as it was.
-        Item::Wardrobe(lead) if settings::body_theirs(lead) => {}
+        // Keep the setting unchanged for unsupported own-body characters.
+        Item::Wardrobe(lead) if settings::body_theirs(lead) && !settings::supports_live(lead) => {}
         Item::Wardrobe(lead) => {
             // Lucia's ON is what was AUTO: the wardrobe's things go on, an outfit the game makes
             // for Lucia herself does not.
@@ -441,13 +456,15 @@ fn change(item: Item, step: i32) {
             settings::set_restore(!settings::restore());
             crate::log(&format!("menu: mod {}", if settings::restore() { "OFF" } else { "ON" }));
         }
+        Item::RestoreLook => { if step > 0 { crate::live_swap::restore_look(); } }
+        Item::LiveSwap => { crate::live_swap::request(step < 0); }
         Item::OwnBody => {
             settings::set_own_body(!settings::own_body());
             crate::log(&format!("menu: characters' own bodies (very experimental) {}", if settings::own_body() { "ON" } else { "OFF" }));
         }
         Item::Voice => {
-            settings::set_voice(!settings::voice());
-            crate::log(&format!("menu: vicki voice {}", if settings::voice() { "ON" } else { "OFF" }));
+            settings::cycle_voice(step);
+            crate::log(&format!("menu: voice {}", settings::voice_label()));
         }
         Item::MenuKey => {
             CAPTURE.store(true, Relaxed);
@@ -898,7 +915,7 @@ impl Draw {
         }
         let top = cards.last().map_or(HEAD_H, |c| c.bottom) + 12;
         // The narrower menu (400 wide, 2026-12-18) wraps a long help line onto a second line.
-        let help = item_help(places[at].0);
+        let help = if crate::copies::warning().is_some() { "Duplicate mod found; see log and restart.".to_owned() } else { item_help(places[at].0) };
         let (mut first, mut second) = (String::new(), String::new());
         for word in help.split(' ') {
             let line = if second.is_empty() && first.is_empty() { word.to_string() } else { format!("{first} {word}") };
@@ -1174,6 +1191,7 @@ pub fn run() {
     // How long each arrow (key or D-pad) has been held, in frames: a held one moves on.
     let mut held = [0u32; 4];
     let mut pad_before: u16 = 0;
+    let mut last_swap_label = crate::live_swap::label();
     let mut shown = false;
     let mut frame = 0u64;
     let mut wheel_hook: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -1216,6 +1234,8 @@ pub fn run() {
         }
         let pad_new = pad & !pad_before;
         pad_before = pad;
+        let runtime_rb = crate::iat::take_portrait_rb();
+        if runtime_rb || (front && pad_new & XINPUT_GAMEPAD_RIGHT_SHOULDER != 0) { crate::wears::portrait_probe(if runtime_rb { "RB observed in runtime input" } else { "RB pressed" }); }
         let pad_on = |b: u16| front && pad_new & b != 0;
         // An arrow held: after a third of a second, one step every third frame. (Left and Right
         // only in the picker.)
@@ -1240,6 +1260,12 @@ pub fn run() {
         let key_is_pickers = picking() && more.contains(&settings::menu_key());
         let toggle = (pressed[0] && !key_is_pickers) || pad_toggle;
         let mut dirty = false;
+        let swap_label = crate::live_swap::label();
+        if swap_label != last_swap_label {
+            crate::log(&format!("BodyMix Lite 2.7.5: Live Model Swap status {last_swap_label} -> {swap_label}"));
+            last_swap_label = swap_label;
+            dirty = true;
+        }
         // The characters' pictures come in one after another.
         let now = pics::ready();
         if now != pictures {
@@ -1299,6 +1325,8 @@ pub fn run() {
             OPEN.store(open, Relaxed);
             if open {
                 pics::start();
+                crate::wears::portrait_probe("menu opened");
+                crate::log(&format!("BodyMix Lite 2.7.6: {} menu opened, lead={}, Live Model Swap={}", settings::menu_key_name(), settings::character(0).id, crate::live_swap::label()));
             } else {
                 // The menu has been seen once with the note that its key moved from F5.
                 settings::menu_key_notice_seen();
@@ -1363,8 +1391,11 @@ pub fn run() {
             }
             if pressed[5] || pad_on(XINPUT_GAMEPAD_A) {
                 if let Some((_, i)) = chosen_of(&groups, PICK_AT.load(Relaxed)) {
+                    if crate::live_swap::can_pick(lead){
                     settings::set_character(lead, i);
+                    crate::live_swap::picked(lead);
                     crate::log(&format!("menu: {} plays as {} (picked from the grid)", lead_name(lead), settings::character(lead).name));
+                    }
                 }
                 PICK.store(0, Relaxed);
                 dirty = true;
@@ -1450,10 +1481,10 @@ mod private_tests {
 
     #[test]
     fn voice_help_lines() {
-        assert_eq!(voice_help(true, false, "lucia"), "Only while Lucia plays as Vicki");
-        assert_eq!(voice_help(true, false, "mandy"), "Only while Lucia plays as Vicki");
+        assert_eq!(voice_help(true, false, "lucia"), "Original Lucia dialogue");
+        assert!(voice_help(true, false, "mandy").starts_with("Mandy"));
         assert_eq!(voice_help(true, true, "vicki"), "Only while the mod is on");
-        assert!(voice_help(true, false, "vicki").starts_with("Vicki's voice"));
+        assert!(voice_help(true, false, "vicki").starts_with("Vicki"));
         assert_eq!(voice_help(false, false, "vicki"), "Lucia's lines in her own voice");
     }
 
