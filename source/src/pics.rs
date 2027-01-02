@@ -435,7 +435,12 @@ fn places() -> impl Iterator<Item = (&'static str, PathBuf)> {
     }
     add("the runtime's folder", std::env::current_exe().ok().map(Into::into));
     add("the working folder", std::env::current_dir().ok().map(Into::into));
-    out.into_iter().chain(std::iter::once_with(modules).flatten().map(|m| ("a module of the game", m)))
+    // Universal fallbacks, after everything above: the folder the voice settled on, then the
+    // running process itself (the game image's file, mapped files, open files).
+    out.into_iter()
+        .chain(std::iter::once_with(modules).flatten().map(|m| ("a module of the game", m)))
+        .chain(std::iter::once_with(|| crate::voice::known_game_dir().map(|d| ("the game folder the voice found", d))).flatten())
+        .chain(std::iter::once_with(|| crate::gamedir::from_process().map(|(d, _)| ("the running game process (mapped or open files)", d))).flatten())
 }
 
 /// The files of the modules loaded in this process, without Windows' own.

@@ -26,7 +26,17 @@ pub struct Range {
     pub crc_orig: u32,
     pub line: u32,
     pub data_off16: u32,
+    /// Whose line it is: [`LUCIA`] or [`JASON`] (line flag [`LINE_JASON`]); set once the lines are read.
+    pub owner: u8,
+    /// Which of the pack's `blobs` holds its data (1 only after [`Pack::join`]).
+    pub src: u8,
 }
+
+/// Owner bits, as in `voice::OWNERS`.
+pub const LUCIA: u8 = 1;
+pub const JASON: u8 = 2;
+/// Line flag bit 1: one of Jason's lines (bit 0: replacement shared with another line).
+pub const LINE_JASON: u16 = 2;
 
 impl Range {
     #[inline]
@@ -53,7 +63,7 @@ pub struct Probe {
     pub kind: u8,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Header {
     pub ver_minor: u16,
     pub flags: u32,
@@ -75,6 +85,8 @@ pub struct Pack {
     pub probes: Vec<Probe>,
     /// The replacement bytes (`blob_size` bytes).
     pub blob: &'static [u8],
+    /// The second pack's replacement bytes ([`Pack::join`]); empty for a pack as read.
+    pub blob2: &'static [u8],
     /// The whole file.
     pub data: &'static [u8],
     /// End of the last range (0 when there are none).
@@ -220,6 +232,8 @@ impl Pack {
                 crc_orig: u32_at(data, o + 12),
                 line: u32_at(data, o + 16),
                 data_off16: u32_at(data, o + 20),
+                owner: LUCIA,
+                src: 0,
             });
         }
         for (k, r) in ranges.iter().enumerate() {
@@ -266,6 +280,13 @@ impl Pack {
             }
             if k > 0 && (lines[k - 1].awc_abs, lines[k - 1].stream) > (l.awc_abs, l.stream) {
                 return Err(format!("line #{k} not sorted by (awc_abs, stream)"));
+            }
+        }
+
+        // line < line_count was checked above.
+        for r in &mut ranges {
+            if lines[r.line as usize].flags & LINE_JASON != 0 {
+                r.owner = JASON;
             }
         }
 
@@ -320,10 +341,44 @@ impl Pack {
             rindex,
             probes,
             blob: &data[blob_off as usize..],
+            blob2: &[],
             data,
             last_end,
             probe_lens,
         })
+    }
+
+    /// Two voices at once: Lucia's ranges of `a` and Jason's of `b` as one table. Where the two
+    /// overlap, Jason's range is left out (counted). The probes and the range index are only for
+    /// the log's decoder lines and are not carried over.
+    pub fn join(a: &Pack, b: &Pack) -> (Pack, usize) {
+        let own = |p: &Pack, owner: u8, src: u8, base: u32| -> Vec<Range> {
+            p.ranges.iter().filter(|r| r.owner == owner).map(|r| Range { src, line: r.line + base, ..*r }).collect()
+        };
+        let mut ranges = own(a, LUCIA, 0, 0);
+        ranges.extend(own(b, JASON, 1, a.lines.len() as u32));
+        ranges.sort_by_key(|r| (r.abs, r.src));
+        let mut kept: Vec<Range> = Vec::with_capacity(ranges.len());
+        let mut dropped = 0;
+        for r in ranges {
+            match kept.last() {
+                Some(q) if q.end() > r.abs => {
+                    dropped += 1;
+                    if r.src == 0 {
+                        // Lucia's range over one of Jason's: his go, hers stays.
+                        while kept.last().is_some_and(|q| q.src == 1 && q.end() > r.abs) {
+                            kept.pop();
+                        }
+                        kept.push(r);
+                    }
+                }
+                _ => kept.push(r),
+            }
+        }
+        let lines = a.lines.iter().chain(&b.lines).map(|l| Line { rindex_first: 0, rindex_count: 0, ..*l }).collect();
+        let last_end = kept.last().map_or(0, |r| r.end());
+        let header = Header { ..a.header };
+        (Pack { header, guards: a.guards.clone(), ranges: kept, lines, rindex: Vec::new(), probes: Vec::new(), blob: a.blob, blob2: b.blob, data: a.data, last_end, probe_lens: [0; 20] }, dropped)
     }
 
     pub fn check_blob(&self) -> Result<(), String> {

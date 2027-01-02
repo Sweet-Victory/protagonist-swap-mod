@@ -1,6 +1,6 @@
 [package]
 name = "protagonist-swap"
-version = "0.8.0-vicki-private"
+version = "4.0.0-rc1"
 edition = "2021"
 description = "PRIVATE: Protagonist Swap 2.2 + Vicki Voice (personal use only)"
 license = "GPL-3.0-or-later"

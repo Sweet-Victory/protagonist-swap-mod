@@ -1,6 +1,6 @@
 @echo off
 setlocal
-echo Protagonist Swap 3.1.1 - install for Hustler
+echo Protagonist Swap 4.0 - install for Hustler
 echo.
 set "D=%~1"
 if "%D%"=="" set /p "D=Drag your Hustler folder here (the one with START.cmd and bin) and press Enter: "
@@ -12,8 +12,11 @@ if defined LARP_MODS_DIR echo Note: LARP_MODS_DIR is set to "%LARP_MODS_DIR%". T
 set "S=%~dp0protagonist-swap.dll"
 if not exist "%S%" ( echo protagonist-swap.dll not found next to this file. Download it from Releases. & pause & exit /b 1 )
 if not exist "%D%\bin\mods" mkdir "%D%\bin\mods"
-if exist "%D%\bin\mods\protagonist-swap.dll" if not exist "%D%\bin\mods\protagonist-swap.dll.before-3.1.1" ren "%D%\bin\mods\protagonist-swap.dll" protagonist-swap.dll.before-3.1.1
+if exist "%D%\bin\mods\protagonist-swap.dll" if not exist "%D%\bin\mods\protagonist-swap.dll.before-4.0" ren "%D%\bin\mods\protagonist-swap.dll" protagonist-swap.dll.before-4.0
 copy /y "%S%" "%D%\bin\mods\protagonist-swap.dll" >nul || ( echo Copy failed. & pause & exit /b 1 )
+if exist "%~dp0voices\*.pack" ( xcopy /e /i /y /q "%~dp0voices" "%D%\bin\mods\voices" >nul && echo Voice packs copied to bin\mods\voices. )
+if exist "%~dp0*.pack" ( ( if not exist "%D%\bin\mods\voices" mkdir "%D%\bin\mods\voices" ) & copy /y "%~dp0*.pack" "%D%\bin\mods\voices\" >nul && echo Voice packs next to this file copied to bin\mods\voices. )
+if not exist "%D%\bin\mods\voices\*.pack" echo No voice pack found: the mod works without one. Voice packs are optional downloads.
 rem Hustler's START.cmd turns mods off (LARP_NO_MODS=1). Take that line out, keep the original.
 for %%F in (START.cmd COMPILE-ALL.cmd) do (
   if exist "%D%\%%F" (

@@ -213,7 +213,9 @@ fn scan(dirs: &[PathBuf], self_path: &Path) -> Vec<Found> {
 
 /// The folders the host may load this mod from: LARP_MODS_DIR, the host's mods folder, the
 /// host's own folder (winmm.dll), the mods folder one up (larp and Larp More Better keep the exe
-/// in bin), and this DLL's own folder.
+/// in bin; it is also Tequila's <root>\mods from its native folder), Tequila's native\mods (read
+/// by Tequila Native besides <root>\mods), and this DLL's own folder. A folder that is not there
+/// is passed over.
 fn mod_dirs(host: &Path, self_path: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(d) = std::env::var_os("LARP_MODS_DIR").filter(|d| !d.is_empty()) {
@@ -223,6 +225,7 @@ fn mod_dirs(host: &Path, self_path: &Path) -> Vec<PathBuf> {
         dirs.push(exe_dir.join("mods"));
         dirs.push(exe_dir.to_path_buf());
         dirs.push(exe_dir.join("..").join("mods"));
+        dirs.push(exe_dir.join("native").join("mods"));
     }
     if let Some(own) = self_path.parent() {
         dirs.push(own.to_path_buf());

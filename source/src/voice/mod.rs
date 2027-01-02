@@ -21,7 +21,8 @@ pub(crate) mod logring;
 // PRIVATE build: some of the pack's fields are read only by vicki-voice's own tests and
 // parser checks; as a crate root vicki-voice exported them, nested here they would warn.
 #[allow(dead_code)]
-mod pack;
+pub(crate) mod pack;
+pub(crate) mod packs;
 mod splice;
 mod stats;
 mod win;
@@ -37,11 +38,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::HMODULE;
-use windows_sys::Win32::Storage::FileSystem::QueryDosDeviceW;
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN};
 use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
-use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
-use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcess, GetCurrentProcessId};
+use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcessId};
 
 use pack::Pack;
 use win::FileId;
@@ -64,10 +63,11 @@ const SIGS: [(usize, &[u8]); 4] = [
     (0x0267_38d0, &[0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xC0, 0x01, 0x00, 0x00]),
 ];
 
-/// What the hooks read. Published once (CTX) after the pack and the guard; never freed.
+/// What the hooks read. Published (CTX) at the start and at every change of voice; never freed (a
+/// read may still be using the one before).
 pub struct Ctx {
     pub cfg: ini::Cfg,
-    pub pack: Option<Pack>,
+    pub pack: Option<&'static Pack>,
     pub story_id: Option<FileId>,
     pub audio_id: Option<FileId>,
     /// SPLICE count per line (for "the first 3 per line" at log level 2).
@@ -111,6 +111,10 @@ pub(crate) fn ctx() -> Option<&'static Ctx> {
 /// playing as Vicki): checked by H1 and H2 on every read and again right before a splice. Off:
 /// the read passes through untouched. Never touches CTX or STATE (the guard's verdict).
 pub(crate) static GATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whose lines are Vicki's while the gate is on: `pack::LUCIA` and `pack::JASON` bits, one per
+/// lead who plays as Vicki with their voice row on. Written before GATE.
+pub(crate) static OWNERS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(pack::LUCIA);
 
 #[inline]
 pub(crate) fn gate_on() -> bool {
@@ -321,13 +325,11 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         Some((a, b)) => format!("DECODER layout ptr_off=0x{a:x} len_off=0x{b:x}"),
     });
 
-    // The pack.
-    let pack = load_pack(cfg);
-
     // The archives and the guard.
     let mut state = splice::OFF;
     let mut off_reason = String::new();
     let mut story_id = None;
+    let mut story = None;
     let mut audio_id = None;
     match archive_path(cfg.archive.as_str(), r"pack\story000\story000.rpf") {
         None => {
@@ -342,41 +344,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
             Ok((file, size, id)) => {
                 logring::text(format!("ARCHIVE story000 {} size {size} fileid {id}", path.display()));
                 story_id = Some(id);
-                match &pack {
-                    None => off_reason = "no pack".into(),
-                    Some(p) => {
-                        if size == p.header.archive_size {
-                            logring::text(format!("GUARD story000 size ok {size}"));
-                        }
-                        let t0 = Instant::now();
-                        let r = guard::check(p, size, cfg.dry_run, |o, b| read_full(&file, o, b));
-                        match r {
-                            Ok(s) => {
-                                logring::text(format!("GUARD {n}/{n} CRC ok {} ms", t0.elapsed().as_millis(), n = p.guards.len()));
-                                if cfg.verify_ranges {
-                                    let t1 = Instant::now();
-                                    match guard::check_ranges(p, |o, b| read_full(&file, o, b)) {
-                                        Ok(bytes) => {
-                                            logring::text(format!("RANGES {n}/{n} original CRC ok ({bytes} bytes) {} ms", t1.elapsed().as_millis(), n = p.ranges.len()));
-                                            state = s;
-                                        }
-                                        Err(e) => {
-                                            logring::text(e.log_line());
-                                            off_reason = e.reason().into();
-                                        }
-                                    }
-                                } else {
-                                    logring::text("RANGES check off by ini (partial splices are not CRC-checked)");
-                                    state = s;
-                                }
-                            }
-                            Err(e) => {
-                                logring::text(e.log_line());
-                                off_reason = e.reason().into();
-                            }
-                        }
-                    }
-                }
+                story = Some((file, size));
             }
         },
     }
@@ -391,18 +359,42 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         },
     }
 
-    let lines = pack.as_ref().map_or(0, |p| p.lines.len());
-    let boxed = Box::new(Ctx {
-        cfg: cfg.clone(),
-        pack,
-        story_id,
-        audio_id,
-        line_hits: (0..lines).map(|_| AtomicU32::new(0)).collect(),
-        line_bits: (0..lines.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-        dec_written: (0..lines * 3).map(|_| AtomicU32::new(0)).collect(),
-    });
+    // The voices. The first pack that fits this game arms the hooks; the packs of the characters in
+    // use are published by the loop below.
+    let found = find_packs(cfg);
+    if found.is_empty() {
+        logring::text("PACKS none (no voices folder beside the DLL): every line keeps its own voice");
+        off_reason = if off_reason.is_empty() { "no pack".into() } else { off_reason };
+    }
+    let ids: Vec<String> = found.iter().map(|f| f.id.clone()).collect();
+    let mut loaded = packs::Loaded::default();
+    packs::set_found(found);
+    if let Some((file, size)) = &story {
+        for id in &ids {
+            if loaded.get(id, |f| load_pack(cfg, f, file, *size)).is_some() {
+                state = if cfg.dry_run { splice::DRYRUN } else { splice::ARMED };
+                break;
+            }
+            off_reason = "no pack fits this game".into();
+        }
+    }
+    let publish = |pack: Option<&'static Pack>| {
+        let lines = pack.map_or(0, |p| p.lines.len());
+        CTX.store(
+            Box::into_raw(Box::new(Ctx {
+                cfg: cfg.clone(),
+                pack,
+                story_id,
+                audio_id,
+                line_hits: (0..lines).map(|_| AtomicU32::new(0)).collect(),
+                line_bits: (0..lines.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                dec_written: (0..lines * 3).map(|_| AtomicU32::new(0)).collect(),
+            })),
+            Release,
+        );
+    };
+    publish(None);
     STATE.store(state, Release);
-    CTX.store(Box::into_raw(boxed), Release);
     logring::text(match state {
         splice::ARMED => "STATE ARMED".to_string(),
         splice::DRYRUN => "STATE DRYRUN".to_string(),
@@ -425,8 +417,9 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     } else {
         if cfg.hook_h2 {
             hooks::install_h2();
-            // Hustler: its own reads of the game's files (overlapped ReadFile, then the wait).
-            hooks::install_hustler_reads();
+            // Hustler and Tequila Native: their own reads of the game's files (ReadFile; on
+            // Hustler overlapped, then the wait).
+            hooks::install_pc_program_reads();
         } else {
             logring::text("HOOK H2 off by ini");
         }
@@ -439,11 +432,33 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     }
 
     // Summaries and totals.
-    let c = ctx().unwrap();
     let mut next_summary = cfg.summary_secs;
     let mut next_total = cfg.total_secs;
     loop {
-        std::thread::sleep(Duration::from_secs(1));
+        // A lead plays as someone else, or the settings were just read: that voice's pack.
+        for _ in 0..10 {
+            if let (true, Some((file, size)), Some(v)) = (state != splice::OFF, &story, packs::pending()) {
+                let t0 = Instant::now();
+                let mut get = |id: Option<&'static str>| id.and_then(|id| loaded.get(id, |f| load_pack(cfg, f, file, *size)));
+                let (a, b) = (get(v[0]), get(v[1]));
+                for p in [a, b].into_iter().flatten() {
+                    win::prefault(p.data);
+                }
+                let (pack, dropped) = packs::combine(a, b);
+                packs::unpublish();
+                publish(pack);
+                packs::published(v);
+                logring::text(format!(
+                    "VOICES Lucia {} Jason {}: {} ranges, {dropped} left out, {} ms",
+                    v[0].map_or("own".into(), |i| if a.is_some() { i.to_string() } else { format!("own ({i} pack failed)") }),
+                    v[1].map_or("own".into(), |i| if b.is_some() { i.to_string() } else { format!("own ({i} pack failed)") }),
+                    pack.map_or(0, |p| p.ranges.len()),
+                    t0.elapsed().as_millis()
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let c = ctx().unwrap();
         let t = uptime();
         if t >= next_summary {
             next_summary = t + cfg.summary_secs;
@@ -466,15 +481,26 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     }
 }
 
-fn load_pack(cfg: &ini::Cfg) -> Option<Pack> {
-    let mut path = resolve(&cfg.pack);
-    let t0 = Instant::now();
-    // One-file build: with no pack file beside the DLL, use the pack carried inside the DLL.
-    let inside = !path.exists() && SELF_PATH.get().is_some();
-    if inside {
-        path = SELF_PATH.get().unwrap().clone();
+/// The voice packs: `voices\\*.pack` beside the DLL. Vicki's may also be the older
+/// `vicki-voice.pack` (or the ini's pack=), or the one carried inside the DLL.
+fn find_packs(cfg: &ini::Cfg) -> Vec<packs::Found> {
+    let mut list = SELF_PATH.get().and_then(|p| p.parent()).map(packs::scan).unwrap_or_default();
+    if !list.iter().any(|f| f.id == "vicki") {
+        let old = resolve(&cfg.pack);
+        if old.is_file() {
+            list.push(packs::Found { id: "vicki".into(), path: old, inside: false });
+        } else if let Some(own) = SELF_PATH.get().filter(|p| win::embedded_pack(p).is_ok()) {
+            list.push(packs::Found { id: "vicki".into(), path: own.clone(), inside: true });
+        }
     }
-    let loaded = if inside { win::embedded_pack(&path) } else { win::load_pack(&path, cfg.pack_ram) };
+    list
+}
+
+/// One pack, checked against this game's archive (its size, the guard, every range's own bytes).
+fn load_pack(cfg: &ini::Cfg, from: &packs::Found, story: &std::fs::File, size: u64) -> Option<Pack> {
+    let t0 = Instant::now();
+    let (path, inside) = (&from.path, from.inside);
+    let loaded = if inside { win::embedded_pack(path) } else { win::load_pack(path, cfg.pack_ram) };
     let data = match loaded {
         Ok(d) => d,
         Err(e) => {
@@ -489,15 +515,13 @@ fn load_pack(cfg: &ini::Cfg) -> Option<Pack> {
             return None;
         }
     };
-    if !cfg.pack_ram || inside {
-        win::prefault(data);
-    }
     let h = &p.header;
     if h.flags != 0 {
         logring::text(format!("PACK flags 0x{:x} has bits this version does not know; carrying on", h.flags));
     }
     logring::text(format!(
-        "PACK {}{} v1.{} id {:08x} lines {} ranges {} guards {} probes {} blob {} bytes built {}Z load {} {} ms",
+        "PACK {} {}{} v1.{} id {:08x} lines {} ranges {} guards {} probes {} blob {} bytes built {}Z load {} {} ms",
+        from.id,
         path.display(),
         if inside { " (inside the DLL)" } else { "" },
         h.ver_minor,
@@ -517,6 +541,24 @@ fn load_pack(cfg: &ini::Cfg) -> Option<Pack> {
             return None;
         }
         logring::text("PACK blob crc ok");
+    }
+    let t1 = Instant::now();
+    if let Err(e) = guard::check(&p, size, cfg.dry_run, |o, b| read_full(story, o, b)) {
+        logring::text(format!("{}: {}", from.id, e.log_line()));
+        return None;
+    }
+    logring::text(format!("GUARD {} {n}/{n} CRC ok {} ms", from.id, t1.elapsed().as_millis(), n = p.guards.len()));
+    if cfg.verify_ranges {
+        let t1 = Instant::now();
+        match guard::check_ranges(&p, |o, b| read_full(story, o, b)) {
+            Ok(bytes) => logring::text(format!("RANGES {} {n}/{n} original CRC ok ({bytes} bytes) {} ms", from.id, t1.elapsed().as_millis(), n = p.ranges.len())),
+            Err(e) => {
+                logring::text(format!("{}: {}", from.id, e.log_line()));
+                return None;
+            }
+        }
+    } else {
+        logring::text("RANGES check off by ini (partial splices are not CRC-checked)");
     }
     Some(p)
 }
@@ -740,7 +782,21 @@ pub(crate) fn host_imports_ntreadfile() -> bool {
 /// The runtime settings that change how the game's files are read, when set (empty otherwise).
 pub(crate) fn host_env_note() -> String {
     let mut s = String::new();
-    for k in ["DARNER_DSTORAGE_IO", "LARP_DSTORAGE_CACHE_GB", "LARP_HOST_NAME"] {
+    // The Tequila ones (LARP_ENGINE and on) are set by its launcher only, so other hosts' lines
+    // stay as they were.
+    for k in [
+        "DARNER_DSTORAGE_IO",
+        "LARP_DSTORAGE_CACHE_GB",
+        "LARP_HOST_NAME",
+        "LARP_ENGINE",
+        "LARP_MOD_COMPAT",
+        "LARP_MOD_PE_COMPAT",
+        "LARP_MOD_COMPAT_PATH",
+        "LARP_MODS_DIR",
+        "LARP_MODS_KEEP_JOB_HOOKS",
+        "LARP_INFLATE_CACHE_MB",
+        "LARP_NO_MODS",
+    ] {
         if let Ok(v) = std::env::var(k) {
             s.push_str(&format!("; {k}={v}"));
             if k == "DARNER_DSTORAGE_IO" && ["overlapped", "direct", "windows"].iter().any(|m| v.trim().eq_ignore_ascii_case(m)) {
@@ -754,9 +810,57 @@ pub(crate) fn host_env_note() -> String {
 /// The game folder the voice reads the archives from, chosen once: the lookup above, checked
 /// against the folder of the game image once it is mapped; else the image's folder, if it holds
 /// the story archive (a runtime's cache copy of the image does not).
+/// The game folder the voice settled on, once it has (never waits): the menu's pictures use it
+/// when none of their own sources has the picture file.
+static KNOWN_GAME_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn known_game_dir() -> Option<PathBuf> {
+    KNOWN_GAME_DIR.get().cloned()
+}
+
 fn game_dir() -> Option<PathBuf> {
     static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
-    DIR.get_or_init(choose_game_dir).clone()
+    DIR.get_or_init(|| {
+        let mut source = String::new();
+        let chosen = match choose_game_dir() {
+            Some(d) => {
+                source = match game_dir_from_files() {
+                    Some((f, from)) if same_dir(&f, &d) => from.to_string(),
+                    _ => "the game image's folder".to_string(),
+                };
+                Some(d)
+            }
+            None => {
+                // Universal fallback: nothing named the folder and the image's file did not give
+                // it (a PRIVATE copy of the image has no file): the running process itself (its
+                // mapped files and its open files), for up to a minute while the runtime opens
+                // the archives.
+                logring::text("GAMEDIR no source named the game folder: looking at the running process (mapped files, open files) for up to 60 s");
+                match crate::gamedir::wait_from_process(Duration::from_secs(60)) {
+                    Some((d, from)) => {
+                        logring::text(format!("GAMEDIR found from the running process: {} (by {from})", d.display()));
+                        source = format!("the running process: {from}");
+                        Some(d)
+                    }
+                    None => {
+                        logring::text("GAMEDIR NOT found from the running process either: set game_dir in protagonist-swap.ini (or archive= in vicki-voice.ini)");
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(d) = &chosen {
+            let _ = KNOWN_GAME_DIR.set(d.clone());
+        }
+        let line = match &chosen {
+            Some(d) => format!("game folder used: {} (found by {source})", d.display()),
+            None => "game folder NOT found by any source (env, ini, launcher files, host folder, game image, running process)".to_string(),
+        };
+        logring::text(format!("GAMEDIR {line}"));
+        crate::log(&format!("vicki voice: {line}"));
+        chosen
+    })
+    .clone()
 }
 
 fn choose_game_dir() -> Option<PathBuf> {
@@ -818,27 +922,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 
 /// The DOS path of the file mapped at `addr`, if it is a mapped file.
 fn mapped_path(addr: usize) -> Option<PathBuf> {
-    let mut buf = [0u16; 1024];
-    let n = unsafe { K32GetMappedFileNameW(GetCurrentProcess(), addr as *const c_void, buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n == 0 {
-        return None;
-    }
-    let dev = String::from_utf16_lossy(&buf[..n]);
-    for letter in b'A'..=b'Z' {
-        let drive = format!("{}:", letter as char);
-        let w = win::wide(&drive);
-        let mut target = [0u16; 512];
-        let m = unsafe { QueryDosDeviceW(w.as_ptr(), target.as_mut_ptr(), target.len() as u32) } as usize;
-        if m == 0 {
-            continue;
-        }
-        let end = target[..m].iter().position(|&c| c == 0).unwrap_or(m);
-        let t = String::from_utf16_lossy(&target[..end]);
-        if !t.is_empty() && dev.len() > t.len() && dev[..t.len()].eq_ignore_ascii_case(&t) && dev.as_bytes()[t.len()] == b'\\' {
-            return Some(PathBuf::from(format!("{drive}{}", &dev[t.len()..])));
-        }
-    }
-    None
+    crate::gamedir::mapped_path(addr)
 }
 
 /// Our own read-only handle (sharing read, write and delete, random access), its size and its

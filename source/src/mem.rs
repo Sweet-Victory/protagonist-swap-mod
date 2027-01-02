@@ -43,3 +43,13 @@ pub fn u64(address: usize) -> Option<u64> {
     let mut b = [0; 8];
     bytes(address, &mut b).then(|| u64::from_le_bytes(b))
 }
+
+/// As [`write_u32`], for eight bytes.
+pub fn write_u64(address: usize, value: u64) -> bool {
+    let mut done = 0usize;
+    // SAFETY: a write within our own process, of eight bytes of ours.
+    unsafe {
+        windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory(GetCurrentProcess(), address as *const c_void, std::ptr::addr_of!(value).cast(), 8, &mut done) != 0
+            && done == 8
+    }
+}

@@ -216,6 +216,37 @@ pub fn hook_mid(place: usize, bytes: &[u8], before: Before, what: &'static str) 
     Ok(Patch { at: place, expected: bytes.to_vec(), new: jump, what })
 }
 
+/// An inline detour of a function entry whose first bytes are `stolen` (whole,
+/// position-independent instructions, at least 5 bytes): the entry becomes `jmp rel32` to a stub
+/// that jumps on to `target` with every register and the stack as the caller left them (so
+/// `target` must have the very same signature), and a trampoline is made that runs `stolen` and
+/// jumps on to `entry + stolen.len()` (calling it is calling the original). Both live in one
+/// fresh executable page within rel32 reach of `entry`. Returns the patch (not yet written: pass
+/// it to [`write_live`]) and the trampoline's address. Used for ntdll!NtReadFile where the host
+/// has no import slot for it.
+pub fn inline_detour(entry: usize, stolen: &[u8], target: usize, what: &'static str) -> Result<(Patch, usize), String> {
+    if stolen.len() < 5 || stolen.len() > 16 {
+        return Err(format!("{what}: {} stolen bytes (5 to 16 needed)", stolen.len()));
+    }
+    let mut found = vec![0u8; stolen.len()];
+    if !crate::mem::bytes(entry, &mut found) || found != stolen {
+        return Err(format!("{what}: bytes at {entry:#x} are {found:02x?}, expected {stolen:02x?}"));
+    }
+    // [0x00] trampoline: stolen bytes, jmp [rip] -> entry + len
+    // [0x40] stub:       jmp [rip] -> target
+    let mut code = stolen.to_vec();
+    code.extend([0xFF, 0x25, 0, 0, 0, 0]);
+    code.extend(((entry + stolen.len()) as u64).to_le_bytes());
+    code.resize(0x40, 0xCC);
+    code.extend([0xFF, 0x25, 0, 0, 0, 0]);
+    code.extend((target as u64).to_le_bytes());
+    let page = place(entry, &code)?;
+    let mut jump = vec![0xE9];
+    jump.extend(rel32(entry + 5, page + 0x40)?);
+    jump.resize(stolen.len(), 0x90);
+    Ok((Patch { at: entry, expected: stolen.to_vec(), new: jump, what }, page))
+}
+
 #[repr(C, align(16))]
 struct AlignedContext(CONTEXT);
 
@@ -232,6 +263,16 @@ pub fn wrote_any() -> bool {
 /// them stands inside the bytes being changed (else they are let go and it is tried again).
 /// Nothing is allocated while threads are suspended (one of them may hold the heap's lock).
 pub fn write_live(patches: &[Patch]) -> Result<(), String> {
+    write_live_inner(patches, true)
+}
+
+/// As [`write_live`], for code outside the game (the voice's inline hook in ntdll): it does not
+/// count as a hook in the game's code, so [`wrote_any`] stays as it was.
+pub fn write_live_outside_game(patches: &[Patch]) -> Result<(), String> {
+    write_live_inner(patches, false)
+}
+
+fn write_live_inner(patches: &[Patch], in_game: bool) -> Result<(), String> {
     // Every patch's place must be live, executable code before any thread is held (a read-only
     // view of the game's file has the same bytes but cannot be hooked).
     for p in patches {
@@ -282,7 +323,9 @@ pub fn write_live(patches: &[Patch]) -> Result<(), String> {
                     failed = Some((p.what, why, p.at));
                     break;
                 }
-                WROTE_ANY.store(true, Relaxed);
+                if in_game {
+                    WROTE_ANY.store(true, Relaxed);
+                }
             }
         }
         for &h in &suspended {
@@ -352,4 +395,40 @@ fn other_threads() -> Vec<HANDLE> {
         CloseHandle(snap);
     }
     out
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE};
+
+    static TRAMP: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "system" fn detour(x: u64) -> u64 {
+        let real: unsafe extern "system" fn(u64) -> u64 = std::mem::transmute(TRAMP.load(Relaxed));
+        real(x * 2) + 1
+    }
+
+    /// The inline detour on a stand-in for a syscall stub: `mov r10, rcx; mov eax, 0x1234;
+    /// add rax, r10; ret` (returns 0x1234 + x). After the detour, f(5) = detour(5) = f'(10) + 1.
+    #[test]
+    fn inline_detour_on_a_stub() {
+        let code: [u8; 12] = [0x4C, 0x8B, 0xD1, 0xB8, 0x34, 0x12, 0x00, 0x00, 0x4C, 0x01, 0xD0, 0xC3];
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!page.is_null());
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), page, code.len()) };
+        let mut old = 0;
+        assert!(unsafe { VirtualProtect(page as _, 4096, PAGE_EXECUTE_READ, &mut old) } != 0);
+        let f: unsafe extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(page) };
+        assert_eq!(unsafe { f(5) }, 0x1234 + 5);
+        let (patch, tramp) = inline_detour(page as usize, &code[..8], detour as *const () as usize, "test").unwrap();
+        TRAMP.store(tramp, Relaxed);
+        let before = WROTE_ANY.load(Relaxed);
+        write_live_outside_game(std::slice::from_ref(&patch)).unwrap();
+        assert_eq!(WROTE_ANY.load(Relaxed), before, "outside the game: not counted as a game hook");
+        assert_eq!(unsafe { f(5) }, 0x1234 + 10 + 1);
+        // Wrong bytes: refused, nothing made.
+        assert!(inline_detour(page as usize, &code[..8], detour as *const () as usize, "again").is_err());
+    }
 }

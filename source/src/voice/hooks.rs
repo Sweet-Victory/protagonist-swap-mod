@@ -1,7 +1,8 @@
 //! The three import-slot hooks of LOADING-PLAN.md (no game code is patched):
 //! - H1: the game's ReadFile slot (game+0x6793970), swapped by a background thread once VODKA has
 //!   filled it with a pointer into vodka.exe; a watchdog re-checks it.
-//! - H2: vodka.exe's own import of ntdll!NtReadFile, swapped at load.
+//! - H2: the host's own import of ntdll!NtReadFile, swapped at load; where the host has none, an
+//!   inline hook of ntdll!NtReadFile itself (`install_h2_inline`).
 //! - H4: the game's XApuEnqueueCommand slot (game+0x6794158): log only (raw dumps and, once the
 //!   layout is known, packet classification).
 //!
@@ -344,7 +345,7 @@ unsafe fn finish(ctx: &Ctx, hook: u8, st: &HookStats, h: HANDLE, buf: *mut u8, r
     let state = crate::voice::STATE.load(Acquire);
     let cfg = splice::Cfg { verify: ctx.cfg.verify, partial: ctx.cfg.partial };
     let slice = std::slice::from_raw_parts_mut(buf, n as usize);
-    splice::apply(&p.ranges, p.blob, i, o, slice, state, cfg, |e| match e {
+    splice::apply_owned(p, i, o, slice, state, cfg, crate::voice::OWNERS.load(Relaxed), |e| match e {
         Event::Splice { range, lo, hi, crc, written } => {
             if written {
                 stats::SPLICES.fetch_add(1, Relaxed);
@@ -662,7 +663,11 @@ thread_local! {
 
 unsafe extern "system" fn h5(h: HANDLE, buf: *mut u8, len: u32, nread: *mut u32, ov: *mut OVERLAPPED) -> BOOL {
     let real: ReadFileFn = std::mem::transmute(REAL_H5.load(Acquire));
+    // An inline H2 underneath (ntdll's NtReadFile) must not splice this read too: H5 does it.
+    let d = DEPTH.with(|c| c.get());
+    DEPTH.with(|c| c.set(d + 1));
     let r = real(h, buf, len, nread, ov);
+    DEPTH.with(|c| c.set(d));
     if ov.is_null() {
         return r;
     }
@@ -704,30 +709,38 @@ unsafe extern "system" fn h6(h: HANDLE, ov: *const OVERLAPPED, n: *mut u32, wait
     r
 }
 
-/// Under Hustler (hustler_game.dll loaded): H5 and H6 in hustler_game.dll's imports. Returns
-/// false where there is no Hustler, so the caller goes on as on the other hosts.
-pub fn install_hustler_reads() -> bool {
-    let w: Vec<u16> = "hustler_game.dll\0".encode_utf16().collect();
-    let base = unsafe { GetModuleHandleW(w.as_ptr()) } as usize;
-    if base == 0 {
+/// Where the game is made into a PC program: H5 and H6 in its system DLL's imports, the first
+/// of [`crate::PC_PROGRAM_SYSTEMS`] that is loaded (hustler_game.dll under Hustler,
+/// tequila_native.dll under Tequila Native; Tequila reads synchronously, so its H6 never matches,
+/// but one code path is kept). Returns false where neither is loaded, so the caller goes on as on
+/// the other hosts.
+pub fn install_pc_program_reads() -> bool {
+    let labels = ["Hustler", "Tequila", "Darner"];
+    let Some((dll, label, base)) = crate::PC_PROGRAM_SYSTEMS.iter().zip(labels).find_map(|(dll, label)| {
+        let w: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+        let base = unsafe { GetModuleHandleW(w.as_ptr()) } as usize;
+        (base != 0).then_some((*dll, label, base))
+    }) else {
         return false;
-    }
+    };
+    // The module's base name in the log: hustler_game+0x.., tequila_native+0x..
+    let short = dll.strip_suffix(".dll").unwrap_or(dll);
     for (name, ours, real) in [
         ("ReadFile", h5 as *const () as usize, &REAL_H5),
         ("GetOverlappedResult", h6 as *const () as usize, &REAL_H6),
     ] {
         let Some(slot) = win::import_slot(base, "kernel32.dll", name) else {
-            logring::text(format!("HOOK Hustler {name} FAIL import slot not found in hustler_game.dll"));
+            logring::text(format!("HOOK {label} {name} FAIL import slot not found in {dll}"));
             continue;
         };
         let Some(before) = read_slot(slot) else {
-            logring::text(format!("HOOK Hustler {name} FAIL slot 0x{slot:x} unreadable"));
+            logring::text(format!("HOOK {label} {name} FAIL slot 0x{slot:x} unreadable"));
             continue;
         };
         real.store(before, SeqCst);
         let ok = unsafe { swap_slot(slot, before, ours) };
         logring::text(format!(
-            "HOOK Hustler {name} slot 0x{slot:x} (hustler_game+0x{:x}) before 0x{before:x} ({}) after 0x{ours:x} {}",
+            "HOOK {label} {name} slot 0x{slot:x} ({short}+0x{:x}) before 0x{before:x} ({}) after 0x{ours:x} {}",
             slot - base,
             self_ref(before),
             if ok { "ok" } else { "FAILED" }
@@ -837,11 +850,21 @@ fn self_ref(addr: usize) -> String {
     win::describe(addr)
 }
 
-/// H2: vodka.exe's import of ntdll!NtReadFile (at load).
+/// Which way H2 went in: 0 not placed, 1 the host's import slot, 2 the inline hook of
+/// ntdll!NtReadFile itself (where the host has no import slot for it).
+pub static H2_PATH: AtomicUsize = AtomicUsize::new(0);
+
+/// H2, the read hook: the host's import of ntdll!NtReadFile when it has one (the proven way: only
+/// the host's own calls come through it); else an inline hook of ntdll!NtReadFile itself
+/// ([`install_h2_inline`]).
 pub fn install_h2() {
     let host = crate::import_host();
     let Some(slot) = win::import_slot(host, "ntdll.dll", "NtReadFile") else {
-        logring::text("HOOK H2 FAIL import slot not found");
+        logring::text(format!(
+            "HOOK H2 import slot not found in {} (the host has no import of ntdll!NtReadFile): trying the inline hook of ntdll!NtReadFile",
+            self_ref(host)
+        ));
+        install_h2_inline();
         return;
     };
     let Some(before) = read_slot(slot) else {
@@ -851,6 +874,9 @@ pub fn install_h2() {
     let ours = h2 as *const () as usize;
     REAL_H2.store(before, SeqCst);
     let ok = unsafe { swap_slot(slot, before, ours) };
+    if ok {
+        H2_PATH.store(1, SeqCst);
+    }
     logring::text(format!(
         "HOOK H2 NtReadFile slot 0x{slot:x} (host+0x{:x}) before 0x{before:x} ({}) after 0x{ours:x} ({}) {}",
         slot - host,
@@ -858,6 +884,129 @@ pub fn install_h2() {
         self_ref(ours),
         if ok { "ok" } else { "FAILED (slot changed or not writable)" }
     ));
+    let line = format!("read hook: H2 path = host import slot ({}){}", self_ref(slot), if ok { "" } else { " FAILED" });
+    logring::text(line.clone());
+    crate::log(&format!("vicki voice: {line}"));
+}
+
+/// The first 8 bytes of ntdll!NtReadFile on x64 Windows 10/11: `mov r10, rcx` (4c 8b d1) and
+/// `mov eax, <syscall number>` (b8 imm32). Both are position-independent, so they can run
+/// from the trampoline; what follows (test/jne/syscall/ret) is left where it is.
+fn ntreadfile_prologue(b: &[u8; 8]) -> bool {
+    b[..4] == [0x4C, 0x8B, 0xD1, 0xB8] && b[6] == 0 && b[7] == 0
+}
+
+thread_local! {
+    /// The inline H2's nesting on this thread (const, no destructor: no allocation).
+    static DEPTH2: Cell<u32> = const { Cell::new(0) };
+}
+
+/// The entry of the inline H2: every NtReadFile call in the process comes here. With the gate
+/// off and no cut window it goes straight on to the original (no TLS, no queries); a call made
+/// inside another H2 call on this thread goes straight on too. Else it is [`h2`] itself, with its
+/// story000 filtering.
+unsafe extern "system" fn h2_inline(fh: HANDLE, ev: HANDLE, apc: *mut u8, apc_ctx: *mut u8, iosb: *mut Iosb, buf: *mut u8, len: u32, byte_off: *const i64, key: *const u32) -> i32 {
+    let real: NtReadFileFn = std::mem::transmute(REAL_H2.load(Acquire));
+    let wanted = match crate::voice::ctx() {
+        None => false,
+        Some(c) => (crate::voice::gate_on() && (c.pack.is_some() || c.cfg.log_reads)) || c.cfg.cut_window.is_some(),
+    };
+    if !wanted {
+        return real(fh, ev, apc, apc_ctx, iosb, buf, len, byte_off, key);
+    }
+    let d = DEPTH2.with(|c| c.get());
+    if d > 0 {
+        return real(fh, ev, apc, apc_ctx, iosb, buf, len, byte_off, key);
+    }
+    DEPTH2.with(|c| c.set(d + 1));
+    let st = h2(fh, ev, apc, apc_ctx, iosb, buf, len, byte_off, key);
+    DEPTH2.with(|c| c.set(d));
+    st
+}
+
+/// H2 as an inline hook of ntdll!NtReadFile, for hosts without an import slot for it (Darner
+/// native, say). Its first 8 bytes must be the plain syscall stub's (`4c 8b d1 b8 xx xx 00 00`;
+/// anything else, such as another tool's hook already there, and nothing is written). They go
+/// to a trampoline (REAL_H2), and the entry becomes a jump to [`h2_inline`], written with every
+/// other thread suspended and none inside those 8 bytes. This DLL's own import of NtReadFile
+/// (Rust's file reads, the voice's own reads of story000 included) is pointed at the
+/// trampoline, so the mod's own reads never pass through the hook.
+pub fn install_h2_inline() {
+    let ntdll = unsafe { GetModuleHandleW(win::wide("ntdll.dll").as_ptr()) } as usize;
+    let entry = if ntdll == 0 {
+        0
+    } else {
+        unsafe { windows_sys::Win32::System::LibraryLoader::GetProcAddress(ntdll as _, b"NtReadFile\0".as_ptr()) }.map_or(0, |f| f as usize)
+    };
+    if entry == 0 {
+        let line = "read hook: H2 NOT placed: ntdll!NtReadFile not found (the voice cannot splice)".to_string();
+        logring::text(format!("HOOK H2 FAIL {line}"));
+        crate::log(&format!("vicki voice: {line}"));
+        return;
+    }
+    let mut first = [0u8; 8];
+    let mut after = [0u8; 24];
+    let readable = crate::mem::bytes(entry, &mut first) && crate::mem::bytes(entry, &mut after);
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(" ");
+    if !readable || !ntreadfile_prologue(&first) {
+        let line = format!(
+            "read hook: H2 NOT placed: ntdll!NtReadFile at 0x{entry:x} starts {} (not the plain syscall stub 4c 8b d1 b8 xx xx 00 00; maybe hooked by another tool): nothing written, the voice cannot splice",
+            hex(&after)
+        );
+        logring::text(format!("HOOK H2 FAIL {line}"));
+        crate::log(&format!("vicki voice: {line}"));
+        return;
+    }
+    let (patch, tramp) = match crate::hook::inline_detour(entry, &first, h2_inline as *const () as usize, "H2 inline NtReadFile") {
+        Ok(x) => x,
+        Err(e) => {
+            let line = format!("read hook: H2 NOT placed: {e}");
+            logring::text(format!("HOOK H2 FAIL {line}"));
+            crate::log(&format!("vicki voice: {line}"));
+            return;
+        }
+    };
+    // The trampoline is the original from now on, before the entry is changed.
+    REAL_H2.store(tramp, SeqCst);
+    // Our own reads go round the hook: this DLL's import slot of NtReadFile -> the trampoline.
+    let own = crate::copies::SELF_MODULE.load(Relaxed);
+    let own_note = match (own != 0).then(|| win::import_slot(own, "ntdll.dll", "NtReadFile")).flatten() {
+        None => "this DLL has no import of NtReadFile (its own reads pass the hook's filters)".to_string(),
+        Some(slot) => match read_slot(slot) {
+            Some(v) if v == entry && unsafe { swap_slot(slot, entry, tramp) } => format!("this DLL's own NtReadFile import (0x{slot:x}) -> trampoline"),
+            Some(v) => format!("this DLL's own NtReadFile import (0x{slot:x}) left as it was (holds 0x{v:x}, not 0x{entry:x})"),
+            None => format!("this DLL's own NtReadFile import (0x{slot:x}) unreadable"),
+        },
+    };
+    let result = crate::hook::write_live_outside_game(std::slice::from_ref(&patch));
+    let ok = result.is_ok();
+    if ok {
+        H2_PATH.store(2, SeqCst);
+    } else {
+        // Nothing went into ntdll: our own slot back to the real function (the trampoline also
+        // works, this only keeps things as they were).
+        if let Some(slot) = (own != 0).then(|| win::import_slot(own, "ntdll.dll", "NtReadFile")).flatten() {
+            unsafe { swap_slot(slot, tramp, entry) };
+        }
+    }
+    logring::text(format!(
+        "HOOK H2 inline ntdll!NtReadFile at 0x{entry:x} ({}) first bytes {} -> jmp to stub 0x{:x}, trampoline 0x{tramp:x}, hook 0x{:x} ({}); {own_note}; {}",
+        self_ref(entry),
+        hex(&after),
+        tramp + 0x40,
+        h2_inline as *const () as usize,
+        self_ref(h2_inline as *const () as usize),
+        match &result {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("FAILED: {e}"),
+        }
+    ));
+    let line = match result {
+        Ok(()) => format!("read hook: H2 path = inline hook of ntdll!NtReadFile at 0x{entry:x} (the host has no import slot); every NtReadFile call in the process is checked, only story000 reads are touched"),
+        Err(e) => format!("read hook: H2 NOT placed: the inline hook of ntdll!NtReadFile failed: {e}"),
+    };
+    logring::text(line.clone());
+    crate::log(&format!("vicki voice: {line}"));
 }
 
 struct Watched {
@@ -1028,6 +1177,16 @@ mod tests {
         1
     }
 
+    /// This Windows' ntdll!NtReadFile starts as the inline H2 expects (read only, nothing hooked).
+    #[test]
+    fn ntreadfile_prologue_on_this_windows() {
+        let entry = unsafe { proc("ntdll.dll", b"NtReadFile\0") };
+        let mut b = [0u8; 8];
+        assert!(crate::mem::bytes(entry, &mut b));
+        assert!(ntreadfile_prologue(&b), "{b:02x?}");
+        assert!(!ntreadfile_prologue(&[0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90]));
+    }
+
     #[test]
     fn hooks_on_real_files() {
         let dir = std::env::temp_dir().join(format!("vv-hooktest-{}", std::process::id()));
@@ -1053,7 +1212,7 @@ mod tests {
         cfg.log_level = 0;
         let ctx = Box::new(Ctx {
             cfg,
-            pack: Some(p),
+            pack: Some(Box::leak(Box::new(p))),
             story_id: Some(story_id),
             audio_id: Some(audio_id),
             line_hits: vec![AtomicU32::new(0)].into_boxed_slice(),
@@ -1063,6 +1222,8 @@ mod tests {
         crate::voice::CTX.store(Box::into_raw(ctx), SeqCst);
         crate::voice::STATE.store(crate::voice::splice::ARMED, SeqCst);
         // PRIVATE build: the user's gate on (the gate-off case is at the end).
+        let _held = crate::settings::hold_for_test();
+        crate::voice::OWNERS.store(crate::voice::pack::LUCIA, SeqCst);
         crate::voice::GATE.store(true, SeqCst);
         unsafe {
             REAL_H1.store(proc("kernel32.dll", b"ReadFile\0"), SeqCst);
@@ -1243,7 +1404,7 @@ mod tests {
         cfg.cut_log = 0;
         let ctx2 = Box::new(Ctx {
             cfg,
-            pack: Some(p2),
+            pack: Some(Box::leak(Box::new(p2))),
             story_id: Some(story_id),
             audio_id: Some(audio_id),
             line_hits: vec![AtomicU32::new(0)].into_boxed_slice(),

@@ -138,8 +138,8 @@ enum Item {
     Moves(usize),
     Places,
     Mod,
-    /// PRIVATE build: Vicki's own voice on Lucia's lines.
-    Voice,
+    /// PRIVATE build: Vicki's own voice on this lead's lines.
+    Voice(usize),
     MenuKey,
     /// The characters' own bodies, for both leads: very experimental, so last of all.
     OwnBody,
@@ -153,9 +153,10 @@ fn under(lead: usize) -> Vec<Item> {
         return vec![Item::Moves(lead)];
     }
     let mut list = vec![Item::Outfit(lead), Item::Wardrobe(lead), Item::Moves(lead)];
-    // PRIVATE build: the voice toggle lives in Lucia's card, and only while she plays as Vicki.
-    if lead == 0 && settings::character(0).id == "vicki" {
-        list.push(Item::Voice);
+    // PRIVATE build: the voice toggle lives in the lead's card, and only while
+    // there is a voice pack for who they play as.
+    if crate::voice::packs::has(settings::character(lead).id) {
+        list.push(Item::Voice(lead));
     }
     list
 }
@@ -256,7 +257,7 @@ fn plays_note(lead: usize) -> &'static str {
     match crate::wears::status(lead) {
         crate::wears::NO_LOOKS => CANNOT,
         crate::wears::NOT_FOUND => "Not in this game",
-        _ if settings::other_kind(lead, settings::character_index(lead)) => "Experimental",
+        _ if settings::other_kind(lead, settings::character_index(lead)) && !(lead == 1 && settings::female_body_on()) => "Experimental",
         _ => "",
     }
 }
@@ -284,7 +285,7 @@ fn note_on(lead: usize, who: usize) -> &'static str {
         plays_note(lead)
     } else if NO_OUTFITS.lock().is_ok_and(|n| n.contains(&key)) {
         CANNOT
-    } else if settings::other_kind(lead, who) {
+    } else if settings::other_kind(lead, who) && !(lead == 1 && settings::female_body_on()) {
         "Experimental"
     } else {
         ""
@@ -310,7 +311,7 @@ fn item_text(item: Item) -> (&'static str, String) {
             let look = if n == 0 { settings::look(lead) } else { settings::look(lead).min(n - 1) };
             ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
         }
-        Item::Wardrobe(lead) if settings::body_theirs(lead) => ("Wardrobe", "Not used".into()),
+        Item::Wardrobe(lead) if settings::body_theirs(lead) && settings::own_body() => ("Wardrobe", "Not used".into()),
         Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
         Item::Moves(lead) => (
             "Moves",
@@ -322,7 +323,7 @@ fn item_text(item: Item) -> (&'static str, String) {
         ),
         Item::Places => ("Swap places", on_off(settings::swap_places())),
         Item::Mod => ("Mod", on_off(!settings::restore())),
-        Item::Voice => ("Vicki voice", on_off(settings::voice())),
+        Item::Voice(lead) => ("Voice", on_off(settings::voice(lead))),
         Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
         Item::OwnBody => ("Own body", on_off(settings::own_body())),
     }
@@ -337,7 +338,7 @@ fn item_help(item: Item) -> String {
             n => format!("One of {}'s own {n} outfits", short_name(lead)),
         },
         Item::Wardrobe(lead) => {
-            if settings::body_theirs(lead) {
+            if settings::body_theirs(lead) && settings::own_body() {
                 "Not used while Own body is on (last row)".into()
             } else if settings::wardrobe(lead) == Wardrobe::Off {
                 format!("{} stays in the outfit above", short_name(lead))
@@ -360,8 +361,8 @@ fn item_help(item: Item) -> String {
         Item::OwnBody => "Characters use their own skeleton: no wardrobe, partner scenes may break; after a load".into(),
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
         // A separate voice mod beside this DLL keeps the built-in voice off, whatever the toggle says.
-        Item::Voice => match crate::voice::separate_files() {
-            [] => voice_help(settings::voice(), settings::restore(), settings::character(0).id).into(),
+        Item::Voice(lead) => match crate::voice::separate_files() {
+            [] => voice_help(lead_name(lead), &short_name(lead), settings::voice(lead), settings::restore()),
             others => format!("Off: a separate voice mod is in the mods folder ({})", others.join(", ")).into(),
         },
         Item::MenuKey => {
@@ -386,15 +387,13 @@ fn menu_title() -> String {
 }
 
 /// PRIVATE build: the help line of the "Vicki voice" row.
-fn voice_help(on: bool, mod_off: bool, lucia: &str) -> &'static str {
+fn voice_help(lead: &str, who: &str, on: bool, mod_off: bool) -> String {
     if !on {
-        "Lucia's lines in her own voice"
+        format!("{lead}'s lines in the original voice")
     } else if mod_off {
-        "Only while the mod is on"
-    } else if lucia != "vicki" {
-        "Only while Lucia plays as Vicki"
+        "Only while the mod is on".into()
     } else {
-        "Vicki's voice on Lucia's lines; lines already heard after a load"
+        format!("{who}'s voice on {lead}'s lines; lines already heard after a load")
     }
 }
 
@@ -420,7 +419,7 @@ fn change(item: Item, step: i32) {
             crate::log(&format!("menu: {}'s look {look}", lead_name(lead)));
         }
         // It does nothing on a character's own body: the setting stays as it was.
-        Item::Wardrobe(lead) if settings::body_theirs(lead) => {}
+        Item::Wardrobe(lead) if settings::body_theirs(lead) && settings::own_body() => {}
         Item::Wardrobe(lead) => {
             // Lucia's ON is what was AUTO: the wardrobe's things go on, an outfit the game makes
             // for Lucia herself does not.
@@ -445,9 +444,9 @@ fn change(item: Item, step: i32) {
             settings::set_own_body(!settings::own_body());
             crate::log(&format!("menu: characters' own bodies (very experimental) {}", if settings::own_body() { "ON" } else { "OFF" }));
         }
-        Item::Voice => {
-            settings::set_voice(!settings::voice());
-            crate::log(&format!("menu: vicki voice {}", if settings::voice() { "ON" } else { "OFF" }));
+        Item::Voice(lead) => {
+            settings::set_voice(lead, !settings::voice(lead));
+            crate::log(&format!("menu: character voice on {}'s lines {}", lead_name(lead), if settings::voice(lead) { "ON" } else { "OFF" }));
         }
         Item::MenuKey => {
             CAPTURE.store(true, Relaxed);
@@ -464,6 +463,7 @@ fn group_name(lead: usize, group: Group) -> &'static str {
         Group::Own | Group::Main => "Main cast",
         Group::Same => ["Women", "Men"][lead],
         Group::Unknown => "Others",
+        Group::Other if lead == 1 && settings::female_body_on() => "Women, on their own body",
         Group::Other => ["Men, experimental on Lucia", "Women, experimental on Jason"][lead],
     }
 }
@@ -1450,16 +1450,14 @@ mod private_tests {
 
     #[test]
     fn voice_help_lines() {
-        assert_eq!(voice_help(true, false, "lucia"), "Only while Lucia plays as Vicki");
-        assert_eq!(voice_help(true, false, "mandy"), "Only while Lucia plays as Vicki");
-        assert_eq!(voice_help(true, true, "vicki"), "Only while the mod is on");
-        assert!(voice_help(true, false, "vicki").starts_with("Vicki's voice"));
-        assert_eq!(voice_help(false, false, "vicki"), "Lucia's lines in her own voice");
+        assert_eq!(voice_help("Jason", "Raul", true, true), "Only while the mod is on");
+        assert!(voice_help("Jason", "Raul", true, false).starts_with("Raul's voice on Jason's lines"));
+        assert_eq!(voice_help("Lucia", "Vicki", false, false), "Lucia's lines in the original voice");
     }
 
     #[test]
     fn menu_title_names_the_version() {
-        assert_eq!(menu_title(), "Protagonist Swap 3.1.1");
+        assert_eq!(menu_title(), "Protagonist Swap 4.0-rc1");
     }
 
     #[test]

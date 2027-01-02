@@ -890,6 +890,30 @@ impl Lead {
         if kind == 3 {
             if let Some(pieces) = look_pieces(appearance) {
                 let (held, of) = self.of_worn(&pieces);
+                // A woman in Jason's place with the wardrobe on: an outfit the game put together
+                // goes on if it has her body in it (the two thirds of `worn_under`) and nothing
+                // cut for a man.
+                if settings::female_wardrobe(self.index) {
+                    let mens: Pieces = pieces.iter().filter(|p| crate::garments::mens(p.0)).copied().collect();
+                    let through = of > 0 && held * 3 >= of * 2 && mens.is_empty();
+                    let id = mem::u32(appearance as usize).unwrap_or(0);
+                    if let Ok(mut said) = GUARDED.lock() {
+                        if !said.contains(&(id, filed)) && said.len() < 4096 {
+                            said.push((id, filed));
+                            say(format_args!(
+                                "{} wears: female body: the game's outfit id {id:#010x} filed {filed:#010x}: {} pieces, {held} of the worn look's {of}, men's: [{}]: {}; all: {}",
+                                self.name,
+                                pieces.len(),
+                                shown(&mens),
+                                if through { "let through" } else { "the look picked is put on in its place" },
+                                shown(&pieces)
+                            ));
+                        }
+                    }
+                    if through {
+                        return None;
+                    }
+                }
                 if of > 0 && held == of && pieces.len() == of {
                     return None;
                 }
@@ -1682,7 +1706,7 @@ fn fit_states(new: u32, ret: u64, ids: &[u32], what: &str) {
     // the other states are emptied and the first of them is given the worn look's remaining
     // pieces. Base and items together are then the look picked in F5, piece for piece.
     for lead in &LEADS {
-        if !lead.known() || !lead.wearing() || (settings::wardrobe(lead.index) != Wardrobe::Off && !lead.body_theirs()) {
+        if !lead.known() || !lead.wearing() || (settings::wardrobe(lead.index) != Wardrobe::Off && (!lead.body_theirs() || settings::female_wardrobe(lead.index))) {
             continue;
         }
         let worn: Pieces = lead.wearing_pieces.lock().map(|p| p.clone()).unwrap_or_default();
@@ -1948,11 +1972,20 @@ fn body_lend(lead: &Lead) {
     let other_kept: Vec<(usize, u32)> = lent[1 - lead.index].as_ref().filter(|l| l.record == other).map(|l| l.extra.clone()).unwrap_or_default();
     let mut extra = Vec::new();
     let mut said = Vec::new();
+    let walk = settings::walk(lead.index);
+    let other_lead = LEADS[1 - lead.index].record.load(Relaxed);
     for off in settings::lend_extra() {
         if off == RECORD_IDENTITY || off == RECORD_BRAWL || off >= 0x2a0 || off % 4 != 0 {
             continue;
         }
-        let Some(mine) = mem::u32(own + off) else { continue };
+        // Couple test: the walk and run words follow `lucia_walk` / `jason_walk`.
+        let walk_word = off == 0x228 || off == 0x1fc;
+        if walk_word && walk == 2 {
+            said.push(format!("+{off:#x} kept (the character's own walk)"));
+            continue;
+        }
+        let from = if walk_word && walk == 1 && other_lead >= 0x1_0000 { other_lead } else { own };
+        let Some(mine) = mem::u32(from + off) else { continue };
         let theirs = other_kept.iter().find(|e| e.0 == off).map(|e| e.1).or_else(|| mem::u32(other + off));
         let Some(theirs) = theirs else { continue };
         if mem::write_u32(other + off, mine) {
@@ -1974,6 +2007,9 @@ pub fn body_give_back(lead: Option<usize>, only_due: bool) {
             continue;
         }
         if let Some(l) = slot.take() {
+            if let Ok(mut keys) = KEY_LENT.try_lock() {
+                key_give_back_slot(index, &mut keys[index], "the identity goes back too");
+            }
             let done = give_back_words(&l);
             say(format_args!(
                 "{}: body: theirs: the character's own identity {:08x}, moves {:08x} and {} further words are back in its record{}",
@@ -1987,11 +2023,161 @@ pub fn body_give_back(lead: Option<usize>, only_due: bool) {
     }
 }
 
+// ---- Couple test (2026-12-31): the lead's model key on the character's record ----
+//
+// THE PROBLEM: with "body: theirs" (and so for every woman played as Jason) holding hands with
+// the partner works, kissing and the other couple moves do not. The game decides "these two are
+// Lucia and Jason" by the model key `+0x60` of each ped's record in many places (the leaf at
+// `+0x51b90` with 60 callers, `+0x1786370`, the pair start/end at `+0x39a6ac0`/`+0x39a7210`, the
+// scene picker `+0x2a97770`, the scripts' lead number `+0x28bf990`, and inline compares in about
+// 15 routines: research\map\relationships.md). The identity `+0x174` lent today is not one of them.
+// So, a moment after the lead is built from the character's model, the lead's own key is written
+// into the character's record too, and the character's own key goes back just before any ped of
+// that model or the lead's is built (the build reads the record) and whenever the identity goes
+// back. The game's key-to-model map keeps keys of its own (`model_of`), so finding a model by its
+// key is not changed. Record-wide: while lent, other peds of that character also count as the lead
+// in those checks (as with test 33's key spoof in December). `lead_key = off` in the ini: never.
+const RECORD_KEY: usize = 0x60;
+/// Milliseconds to wait after a build of the character's model or the lead's before the key is lent.
+const KEY_WAIT_MS: u64 = 2000;
+
+fn now_ms() -> u64 {
+    unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
+}
+
+/// Per lead: the character's record holding the lead's key, and the character's own key.
+static KEY_LENT: Mutex<[Option<(usize, u64)>; 2]> = Mutex::new([None, None]);
+/// Per lead: when (tick ms) a ped of the character's model or the lead's was last built; u64::MAX:
+/// never lend again this run (a check failed).
+static KEY_BUILT: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Per lead: builds seen since the last status line, and when that line was written.
+static KEY_BUILDS: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
+static KEY_SAID: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+fn key_give_back_slot(index: usize, slot: &mut Option<(usize, u64)>, why: &str) {
+    if let Some((record, own)) = slot.take() {
+        let done = mem::write_u64(record + RECORD_KEY, own);
+        say(format_args!(
+            "{}: couple: the character's own model key {own:016x} is back in its record ({why}){}",
+            LEADS[index].name,
+            if done { "" } else { " COULD NOT BE WRITTEN" }
+        ));
+    }
+}
+
+/// Puts the character's own key back for `lead` (or both).
+fn key_give_back(lead: Option<usize>, why: &str) {
+    let Ok(mut lent) = KEY_LENT.lock() else { return };
+    for (index, slot) in lent.iter_mut().enumerate() {
+        if lead.is_none_or(|l| l == index) {
+            key_give_back_slot(index, slot, why);
+        }
+    }
+}
+
+/// From the build hook, before the game builds a ped of model `number`: the record must hold its
+/// own key while it is read.
+fn key_before_build(number: usize) {
+    for lead in &LEADS {
+        if number == lead.number.load(Relaxed) || number == lead.other_number.load(Relaxed) {
+            if KEY_BUILT[lead.index].load(Relaxed) != u64::MAX {
+                KEY_BUILT[lead.index].store(now_ms(), Relaxed);
+            }
+            KEY_BUILDS[lead.index].fetch_add(1, Relaxed);
+            if KEY_LENT.lock().is_ok_and(|l| l[lead.index].is_some()) {
+                key_give_back(Some(lead.index), "a ped of that model or the lead's is being built");
+            }
+        }
+    }
+}
+
+/// Every frame, on the game's thread: lends or gives back the key as the state asks.
+fn key_tick() {
+    for lead in &LEADS {
+        let other = lead.other_record.load(Relaxed);
+        let identity_lent = LENT.lock().is_ok_and(|l| l[lead.index].as_ref().is_some_and(|x| x.record == other));
+        let want = settings::lead_key() && !settings::restore() && lead.wearing() && lead.body_theirs() && identity_lent && other >= 0x1_0000;
+        let Ok(mut lent) = KEY_LENT.lock() else { return };
+        if !want {
+            if lent[lead.index].is_some() {
+                key_give_back_slot(lead.index, &mut lent[lead.index], "body: theirs is no longer in use for this lead");
+            }
+            continue;
+        }
+        if let Some((record, _)) = lent[lead.index] {
+            if record != other {
+                key_give_back_slot(lead.index, &mut lent[lead.index], "the lead plays someone else now");
+            }
+            continue;
+        }
+        let (built, now) = (KEY_BUILT[lead.index].load(Relaxed), now_ms());
+        if built == u64::MAX {
+            continue;
+        }
+        if now.saturating_sub(built) < KEY_WAIT_MS {
+            // A status line at most every 30 s while it waits.
+            if now.saturating_sub(KEY_SAID[lead.index].load(Relaxed)) > 30_000 {
+                KEY_SAID[lead.index].store(now, Relaxed);
+                say(format_args!(
+                    "{}: couple: waiting to lend the key: {} builds of the character's model or the lead's in the last while",
+                    lead.name,
+                    KEY_BUILDS[lead.index].swap(0, Relaxed)
+                ));
+            }
+            continue;
+        }
+        // Both leads as the same character: one key only.
+        if lent[1 - lead.index].is_some_and(|(r, _)| r == other) {
+            continue;
+        }
+        let (Some(theirs), Some(mine)) = (mem::u64(other + RECORD_KEY), mem::u64(lead.record.load(Relaxed) + RECORD_KEY)) else { continue };
+        if mine != lead.key || theirs == 0 || settings::LEAD_KEYS.contains(&theirs) {
+            say(format_args!("{}: couple: no key lent: the lead's record holds {mine:016x}, the character's {theirs:016x}", lead.name));
+            KEY_BUILT[lead.index].store(u64::MAX, Relaxed);
+            continue;
+        }
+        if mem::write_u64(other + RECORD_KEY, mine) {
+            lent[lead.index] = Some((other, theirs));
+            say(format_args!(
+                "{}: couple: the character's record (model key {theirs:016x}) now carries the lead's key {mine:016x}: kiss, hug and the pair's scenes should see {}",
+                lead.name, lead.name
+            ));
+        } else {
+            say(format_args!("{}: couple: the lead's key COULD NOT BE WRITTEN into the character's record", lead.name));
+            KEY_BUILT[lead.index].store(u64::MAX, Relaxed);
+        }
+    }
+}
+
 /// Alpha 2.1: the Moves choice on a lead's OWN body too (Jason fighting like Lucia, and the other
 /// way round, with the wardrobe still working). The lead's own record gets the chosen brawling
 /// style just before the lead is built; the original is kept and written back when the choice
 /// is the lead's own again or the lead is built from a character's model.
 static OWN_MOVES: Mutex<[Option<u32>; 2]> = Mutex::new([None, None]);
+
+/// Jason's own word at `+0x21c` of his record while Lucia's stands there (0: his own stands).
+static WARDROBE_KEPT: AtomicUsize = AtomicUsize::new(0);
+
+/// The wardrobe and the shops offer what is filed under the word at `+0x21c` of the LEAD's record
+/// (research, 2026-12-09), whatever body the lead has. While a woman is played as Jason, on a
+/// woman's body and with the wardrobe on, that is Lucia's word; else his own. Touches memory only.
+fn wardrobe_word(lend: bool) {
+    let (jason, lucia) = (LEADS[1].record.load(Relaxed), LEADS[0].record.load(Relaxed));
+    if jason < 0x1_0000 || lucia < 0x1_0000 {
+        return;
+    }
+    let kept = WARDROBE_KEPT.load(Relaxed) as u32;
+    let (Some(now), Some(hers)) = (mem::u32(jason + RECORD_WARDROBE), mem::u32(lucia + RECORD_WARDROBE)) else { return };
+    if lend && kept == 0 && now != hers && now != 0 && hers != 0 {
+        if mem::write_u32(jason + RECORD_WARDROBE, hers) {
+            WARDROBE_KEPT.store(now as usize, Relaxed);
+            say(format_args!("Jason: female body: the wardrobe and shops have Lucia's clothes ({now:08x} -> {hers:08x})"));
+        }
+    } else if !lend && kept != 0 && mem::write_u32(jason + RECORD_WARDROBE, kept) {
+        WARDROBE_KEPT.store(0, Relaxed);
+        say(format_args!("Jason: the wardrobe and shops have his own clothes again ({kept:08x})"));
+    }
+}
 
 fn own_moves(lead: &Lead, active: bool) {
     let own = lead.record.load(Relaxed);
@@ -2030,6 +2216,7 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
     let regs = unsafe { &mut *regs };
     ready_early();
     let number = (regs.rcx as u32 & NO_MODEL) as usize;
+    key_before_build(number);
     let Some(lead) = LEADS.iter().find(|l| l.known() && l.number.load(Relaxed) == number) else {
         // "Swap places": a ped of the character a lead plays as.
         if let Some(lead) = LEADS.iter().find(|l| l.played() && number != NO_MODEL as usize && l.other_number.load(Relaxed) == number) {
@@ -2048,6 +2235,9 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
         let (other, look) = (lead.other_number.load(Relaxed) as u64, lead.look.load(Relaxed) as u64);
         lead.body_files();
         body_lend(lead);
+        if lead.index == 1 {
+            wardrobe_word(settings::female_wardrobe(1));
+        }
         wears_said(lead, "body: theirs (experimental): built from the character's own model, in the look picked", regs.rdx, 0, regs.ret);
         regs.rcx = (regs.rcx & !u64::from(NO_MODEL)) | other;
         if look != 0 {
@@ -2172,10 +2362,15 @@ unsafe extern "C" fn tick(_regs: *mut Regs) {
             }
         }
     }
+    // Switched off or to someone else in the menu: his own clothes' word at once, not at a load.
+    if WARDROBE_KEPT.load(Relaxed) != 0 && !(LEADS[1].body_theirs() && settings::female_wardrobe(1)) {
+        wardrobe_word(false);
+    }
     presets_tick();
     emptied_check();
     guard_tick();
     chain_tick();
+    key_tick();
     IN_TICK.store(false, Relaxed);
 }
 

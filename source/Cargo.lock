@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "protagonist-swap"
-version = "0.8.0-vicki-private"
+version = "4.0.0-rc1"
 dependencies = [
  "miniz_oxide",
  "windows-sys",

@@ -80,7 +80,18 @@ pub fn first_overlap(ranges: &[Range], last_end: u64, o: u64, n: u64) -> Option<
 
 /// Walks the ranges from `i` that overlap `[o, o+buf.len())` and splices each (state ARMED),
 /// or only reports it (DRYRUN), or reports it as missed (OFF). `blob` is the pack's blob.
-pub fn apply(ranges: &[Range], blob: &[u8], mut i: usize, o: u64, buf: &mut [u8], state: u8, cfg: Cfg, mut on: impl FnMut(Event)) {
+#[cfg(test)]
+pub fn apply(ranges: &[Range], blob: &[u8], i: usize, o: u64, buf: &mut [u8], state: u8, cfg: Cfg, on: impl FnMut(Event)) {
+    walk(ranges, [blob, &[]], i, o, buf, state, cfg, 0xFF, on)
+}
+
+/// Splices the pack's ranges from `i` that belong to `owners` (bits [`crate::voice::pack::LUCIA`] and
+/// `JASON`); every other range is left as the game has it, with no event.
+pub fn apply_owned(p: &crate::voice::pack::Pack, i: usize, o: u64, buf: &mut [u8], state: u8, cfg: Cfg, owners: u8, on: impl FnMut(Event)) {
+    walk(&p.ranges, [p.blob, p.blob2], i, o, buf, state, cfg, owners, on)
+}
+
+fn walk(ranges: &[Range], blobs: [&[u8]; 2], mut i: usize, o: u64, buf: &mut [u8], state: u8, cfg: Cfg, owners: u8, mut on: impl FnMut(Event)) {
     let end = o.saturating_add(buf.len() as u64);
     while i < ranges.len() && ranges[i].abs < end {
         let r = ranges[i];
@@ -88,7 +99,7 @@ pub fn apply(ranges: &[Range], blob: &[u8], mut i: usize, o: u64, buf: &mut [u8]
         let e = r.end();
         let lo = o.max(s);
         let hi = end.min(e);
-        if lo >= hi {
+        if lo >= hi || r.owner & owners == 0 {
             i += 1;
             continue;
         }
@@ -127,7 +138,7 @@ pub fn apply(ranges: &[Range], blob: &[u8], mut i: usize, o: u64, buf: &mut [u8]
             let src_at = r.data_off16 as usize * 16 + (lo - s) as usize;
             let dst_at = (lo - o) as usize;
             let len = (hi - lo) as usize;
-            match (blob.get(src_at..src_at + len), buf.get_mut(dst_at..dst_at + len)) {
+            match (blobs[(r.src & 1) as usize].get(src_at..src_at + len), buf.get_mut(dst_at..dst_at + len)) {
                 (Some(src), Some(dst)) => dst.copy_from_slice(src),
                 // Validated packs cannot get here; never panic inside a hook.
                 _ => {
@@ -270,6 +281,24 @@ mod tests {
         // verify=0: spliced anyway, crc=off.
         let (_, ev) = read(&bad, &p, 0x1000, 300, ARMED, Cfg { verify: false, partial: true });
         assert!(matches!(ev[0], Event::Splice { crc: CrcKind::Off, written: true, .. }));
+    }
+
+    /// Lucia's and Jason's ranges in one read: each is spliced only for its own owner bit.
+    #[test]
+    fn owners_are_separate() {
+        use crate::voice::pack::{Pack, JASON, LUCIA};
+        let orig: Vec<u8> = (0..64u8).collect();
+        let a = RangeIn { abs: 0x1000, orig: orig[0..16].to_vec(), repl: vec![0xAA; 16], line_id: 1 };
+        let b = RangeIn { abs: 0x1010, orig: orig[16..32].to_vec(), repl: vec![0xBB; 16], line_id: 2 };
+        let mut p = Pack::parse(leak(pack(0x10000, &[(0, 16, 0)], &[a, b], &[]))).unwrap();
+        assert!(p.ranges.iter().all(|r| r.owner == LUCIA), "no flag: Lucia, as in every pack so far");
+        p.ranges[1].owner = JASON;
+        for (owners, first, second) in [(0u8, 0u8, 16u8), (LUCIA, 0xAA, 16), (JASON, 0, 0xBB), (LUCIA | JASON, 0xAA, 0xBB)] {
+            let (mut buf, mut n) = (orig.clone(), 0);
+            apply_owned(&p, 0, 0x1000, &mut buf, ARMED, CFG, owners, |_| n += 1);
+            assert_eq!((buf[0], buf[16], n), (first, second, owners.count_ones()));
+            assert_eq!(buf[32..], orig[32..]);
+        }
     }
 
     #[test]

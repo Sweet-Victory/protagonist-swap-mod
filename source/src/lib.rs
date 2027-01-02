@@ -1,5 +1,5 @@
 //! The Protagonist Swap mod, a standalone DLL (grown out of the Vicky mod): it loads into the
-//! runtime (Darner, larp/CNF or VODKA), finds the game's image in memory, places its hooks ("a lead
+//! runtime (Darner, larp/CNF, VODKA, Hustler or Tequila), finds the game's image in memory, places its hooks ("a lead
 //! wears", `wears`), reads its settings from `protagonist-swap.ini` (`settings`), and has a
 //! menu on Page Up (`ui`, with `iat` hiding its keys from the game while it is open, `grid` for the
 //! picker's layout, and `pics`, `ttdb` and `bc7` for the characters' pictures). `datapatch`
@@ -19,6 +19,8 @@ mod copies;
 #[allow(dead_code)]
 mod datapatch;
 mod exports;
+mod gamedir;
+mod garments;
 mod grid;
 mod hook;
 mod iat;
@@ -63,16 +65,28 @@ use windows_sys::Win32::System::Threading::{CreateThread, GetCurrentProcess, Get
 
 
 /// The mod's version. It is written in the log's "loaded" line and in the menu's title.
-pub(crate) const VERSION: &str = "3.1.1";
+pub(crate) const VERSION: &str = "4.0-rc1";
 
 /// The hosts the built-in voice starts on. The installer (install.ps1) looks for this exact text
 /// in the DLL's bytes before it installs on a host other than VODKA; it is written into the
 /// voice's start line below, so it stays in the binary.
-const VOICE_HOSTS: &str = "vicki voice hosts: vodka larp darner hustler";
+const VOICE_HOSTS: &str = "vicki voice hosts: vodka larp darner hustler tequila";
 
 /// The runtime this DLL runs in, by the host exe's file name: `vodka.exe`, `larp*.exe` (CNF /
-/// LarpCity, larp-more-better incl. larp-znver5 / larp-alderlake) or `darner*.exe`.
+/// LarpCity, larp-more-better incl. larp-znver5 / larp-alderlake), `darner*.exe`, `hustler*.exe`
+/// or `tequila*.exe` (Tequila's Classic renderer, of the larp line). Tequila's Native renderer
+/// (the game made into a PC program, of the Hustler line) is known first by its
+/// tequila_native.dll, whatever its exe is called: native\tequila.exe, shown as
+/// <root>\tequila.exe, or renamed for mods (LARP_HOST_NAME).
 fn host_kind(host: &std::path::Path) -> Option<&'static str> {
+    if tequila_native() != 0 {
+        return Some("tequila-native");
+    }
+    host_kind_by_name(host)
+}
+
+/// [`host_kind`] by the exe's file name alone.
+fn host_kind_by_name(host: &std::path::Path) -> Option<&'static str> {
     let name = host.file_name()?.to_string_lossy().to_ascii_lowercase();
     if !name.ends_with(".exe") {
         None
@@ -85,31 +99,49 @@ fn host_kind(host: &std::path::Path) -> Option<&'static str> {
     } else if name.starts_with("hustler") {
         // Hustler (CoinTosser): the game itself is the exe, made into a PC program.
         Some("hustler")
+    } else if name.starts_with("tequila") {
+        // Tequila's Classic renderer (tequila.exe, of the larp line).
+        Some("tequila")
     } else {
         None
     }
 }
 
-/// The module whose imports stand for the console's system: the host exe on VODKA, larp and
-/// Darner; under Hustler the game itself is the exe and its system is hustler_game.dll, which
-/// imports NtReadFile, GetAsyncKeyState, XInputGetState and GetRawInputData as those hosts do.
+/// The base of Tequila Native's tequila_native.dll in this process, or 0.
+fn tequila_native() -> usize {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let name: Vec<u16> = "tequila_native.dll\0".encode_utf16().collect();
+    unsafe { GetModuleHandleW(name.as_ptr()) as usize }
+}
+
+/// The modules that stand for the console's system where the game itself is the exe (made into
+/// a PC program): Hustler's, then Tequila Native's. The first one loaded is taken.
+pub(crate) const PC_PROGRAM_SYSTEMS: [&str; 3] = ["hustler_game.dll", "tequila_native.dll", "darner_native.dll"];
+
+/// The module whose imports stand for the console's system: the host exe on VODKA, larp, Darner
+/// and Tequila Classic; under Hustler and Tequila Native the game itself is the exe and its
+/// system is hustler_game.dll or tequila_native.dll ([`PC_PROGRAM_SYSTEMS`], the first one
+/// loaded), which import NtReadFile, GetAsyncKeyState, XInputGetState and GetRawInputData as
+/// those hosts do.
 pub(crate) fn import_host() -> usize {
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    let name: Vec<u16> = "hustler_game.dll\0".encode_utf16().collect();
-    let hustler = unsafe { GetModuleHandleW(name.as_ptr()) } as usize;
-    if hustler != 0 {
-        hustler
-    } else {
-        unsafe { GetModuleHandleW(std::ptr::null()) as usize }
+    for dll in PC_PROGRAM_SYSTEMS {
+        let name: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+        let base = unsafe { GetModuleHandleW(name.as_ptr()) } as usize;
+        if base != 0 {
+            return base;
+        }
     }
+    unsafe { GetModuleHandleW(std::ptr::null()) as usize }
 }
 
 /// The game this is for: game_scarlett_master.exe of the Xbox version 1.0.2.1, by its PE header.
 const GAME_MACHINE: u16 = 0x8664;
 const GAME_TIMESTAMP: u32 = 0x6AF7_83D4;
 const GAME_SIZE_OF_IMAGE: u32 = 0x0B06_D000;
-/// The same game as Hustler's builder makes it into a PC program (hustler.exe): its own code, two
-/// sections added at the end, so the image is a little larger.
+/// The same game as Hustler's builder makes it into a PC program (hustler.exe; Tequila Native's
+/// is the same size once its mod-compat header is put back): its own code, two sections added
+/// at the end, so the image is a little larger.
 const HUSTLER_SIZE_OF_IMAGE: u32 = 0x0B07_3000;
 
 /// This DLL's own path, and how it came in.
@@ -194,17 +226,23 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     // right after its attach (its own thread: reads vicki-voice.ini, loads the pack, checks the
     // archive; its hooks stay inert until the settings below open the gate). Its read hook (H2)
     // is the host exe's own import of ntdll!NtReadFile, which VODKA, larp (CNF, larp-more-better)
-    // and Darner all read the game's files through. VODKA: from its mods folder only (as in the
-    // build proven on 0.7.3). larp* and darner*: from a mods folder or as winmm.dll. On every host
-    // the exe must import NtReadFile, or the voice is not started.
+    // and Darner all read the game's files through (Tequila Classic as larp; on Hustler and
+    // Tequila Native it is their system DLL's import, see import_host). VODKA: from its mods
+    // folder only (as in the build proven on 0.7.3). larp* and darner*: from a mods folder or as
+    // winmm.dll. Universal build: a host without that import gets an inline hook of
+    // ntdll!NtReadFile instead (voice/hooks.rs install_h2_inline), and a host not known by name
+    // starts the voice once the game image is found in it.
     let kind = host_kind(&host);
     let has_ntreadfile = voice::host_imports_ntreadfile();
+    // Universal: any host counts once the game image is found in it (LMB/"moonshot" native
+    // builds, renamed exes, ...); only vodka.exe with this DLL as winmm.dll is refused. A host
+    // the name does not tell starts the voice only after the game is found (below). A host
+    // without an import of ntdll!NtReadFile gets the inline hook of ntdll!NtReadFile instead.
     let voice_why_not: Option<String> = match kind {
-        None => Some(format!("host exe {} is not vodka.exe, larp*.exe or darner*.exe", host.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()))),
         Some("vodka") if AS_PROXY => Some("vodka.exe with this DLL as winmm.dll (VODKA: use its mods folder)".to_string()),
-        Some(_) if !has_ntreadfile => Some("the host exe does not import ntdll!NtReadFile (the voice's read hook)".to_string()),
-        Some(_) => None,
+        _ => None,
     };
+    let defer_voice = kind.is_none();
     let voice_host = voice_why_not.is_none();
     // The claim against other copies in this process (`copies`): made here, before the voice
     // starts, so that the first copy loaded owns the voice and the hooks, and any copy loaded
@@ -214,9 +252,11 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         copies::Claim::Theirs(path) => Some(path),
         copies::Claim::Ours | copies::Claim::NoGuard => None,
     };
-    if voice_host && claimed_by.is_none() {
+    let mut voice_started = false;
+    if voice_host && claimed_by.is_none() && !defer_voice {
         if let Some(path) = SELF_PATH.get() {
             voice::start(path.clone());
+            voice_started = true;
         }
     }
     let how = if AS_PROXY {
@@ -241,12 +281,18 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     let (game_dir, game_dir_from) = voice::game_dir_for_log();
     log(&format!(
         "host: {} ({}, {}); game dir: {} ({game_dir_from}){}",
-        kind.unwrap_or("unknown"),
+        kind.unwrap_or("other (by exe name; counts once the game image is found)"),
         host.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned()),
         if AS_PROXY { "as winmm.dll" } else { "from a mods folder" },
         game_dir.as_ref().map_or("not known yet".to_string(), |d| d.display().to_string()),
         voice::host_env_note()
     ));
+    // Tequila: which of its two renderers this is (only there, so other hosts' logs stay as they were).
+    match kind {
+        Some("tequila-native") => log(&format!("host kind: tequila-native (tequila_native.dll at 0x{:x})", tequila_native())),
+        Some("tequila") => log("host kind: tequila (Classic)"),
+        _ => {}
+    }
     // This copy, and every copy lying where the host loads mods from (by folder listing only).
     for line in copies::report(&host) {
         log(&line);
@@ -258,7 +304,20 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         log(&format!("standing down: another Protagonist Swap copy was loaded first and owns the voice and the hooks: {path}"));
         return 0;
     }
-    if voice_host && !voice::separate_files().is_empty() {
+    log(&format!(
+        "read hook plan: {}",
+        if has_ntreadfile {
+            "the host imports ntdll!NtReadFile: H2 goes in its import slot (the proven way)"
+        } else {
+            "the host has no import of ntdll!NtReadFile: H2 will be an inline hook of ntdll!NtReadFile (fallback)"
+        }
+    ));
+    if voice_host && defer_voice {
+        log(&format!(
+            "vicki voice: host {} is not known by name: the voice starts once the game image is found in this process ({VOICE_HOSTS}; any host where the game is found)",
+            host.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned())
+        ));
+    } else if voice_host && !voice::separate_files().is_empty() {
         log(&format!(
             "vicki voice: built in but OFF on {}: a separate voice mod is in this DLL's folder ({})",
             kind.unwrap_or("?"),
@@ -304,6 +363,18 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         ));
         if let Some(line) = settings::reload() {
             log(&line);
+        }
+        // A host not known by name: the game is here, so the voice starts now.
+        if voice_host && defer_voice && !voice_started {
+            voice_started = true;
+            if let Some(path) = SELF_PATH.get() {
+                if voice::separate_files().is_empty() {
+                    log(&format!("vicki voice: built in and started on host \"other\" now that the game image is found ({VOICE_HOSTS}; any host where the game is found)"));
+                } else {
+                    log(&format!("vicki voice: built in but OFF: a separate voice mod is in this DLL's folder ({})", voice::separate_files().join(", ")));
+                }
+                voice::start(path.clone());
+            }
         }
 
         // The hooks: once the code at every hook's place has been as this build has it for 3 s
@@ -536,5 +607,38 @@ mod gamefind_tests {
         let data = vec![0u8; 0x10000];
         let at = data.as_ptr() as usize;
         assert!(unsafe { game_copy_check(at, 0) }.2.is_some());
+    }
+}
+
+#[cfg(test)]
+mod host_kind_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn host_kinds_by_exe_name() {
+        // No tequila_native.dll in a test process: the exe's name decides, as on every host but
+        // Tequila Native.
+        assert_eq!(tequila_native(), 0);
+        for (exe, kind) in [
+            (r"C:\VODKA\vodka.exe", Some("vodka")),
+            (r"C:\LMB\bin\larp-znver5.exe", Some("larp")),
+            (r"C:\CNF\bin\larp.exe", Some("larp")),
+            (r"C:\Darner\darner.exe", Some("darner")),
+            (r"C:\Hustler\bin\hustler.exe", Some("hustler")),
+            (r"C:\Tequila\tequila.exe", Some("tequila")),
+            (r"C:\Tequila\TEQUILA.EXE", Some("tequila")),
+            (r"C:\Tequila\tequila-launcher.dll", None),
+            (r"C:\Other\game.exe", None),
+        ] {
+            assert_eq!(host_kind(Path::new(exe)), kind, "{exe}");
+        }
+    }
+
+    #[test]
+    fn import_host_without_a_pc_program_is_the_exe() {
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        assert_eq!(import_host(), unsafe { GetModuleHandleW(std::ptr::null()) as usize });
+        assert_eq!(PC_PROGRAM_SYSTEMS, ["hustler_game.dll", "tequila_native.dll", "darner_native.dll"]);
     }
 }
