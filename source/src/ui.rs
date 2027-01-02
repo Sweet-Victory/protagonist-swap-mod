@@ -143,6 +143,8 @@ enum Item {
     MenuKey,
     /// The characters' own bodies, for both leads: very experimental, so last of all.
     OwnBody,
+    LiveSwap,
+    RestoreLook,
 }
 
 /// The items under a lead's "plays as": only the moves while the lead is themselves.
@@ -168,6 +170,10 @@ fn items() -> Vec<Item> {
         list.extend(under(lead));
     }
     list.extend([Item::Places, Item::Mod, Item::MenuKey, Item::OwnBody]);
+    // BodyMix's Live Model Swap and Restore Last Look need its C++ part (`--features bodymix`).
+    if cfg!(feature = "bodymix") {
+        list.extend([Item::LiveSwap, Item::RestoreLook]);
+    }
     list
 }
 
@@ -192,7 +198,11 @@ fn layout() -> (Vec<(Item, RECT)>, Vec<RECT>, i32) {
         rows.extend(under(lead).into_iter().map(|it| (it, ROW_H)));
         card(rows, &mut y);
     }
-    card(vec![(Item::Places, ROW_H), (Item::Mod, ROW_H), (Item::MenuKey, ROW_H), (Item::OwnBody, ROW_H)], &mut y);
+    let mut last = vec![(Item::Places, ROW_H), (Item::Mod, ROW_H), (Item::MenuKey, ROW_H), (Item::OwnBody, ROW_H)];
+    if cfg!(feature = "bodymix") {
+        last.extend([(Item::LiveSwap, ROW_H), (Item::RestoreLook, ROW_H)]);
+    }
+    card(last, &mut y);
     (places, cards, y + FOOT_H)
 }
 
@@ -311,8 +321,8 @@ fn item_text(item: Item) -> (&'static str, String) {
             let look = if n == 0 { settings::look(lead) } else { settings::look(lead).min(n - 1) };
             ("Outfit", if n == 0 { look.to_string() } else if look >= own { "Base skin".into() } else { format!("{look} of {}", n - 1) })
         }
-        Item::Wardrobe(lead) if settings::body_theirs(lead) && settings::own_body() => ("Wardrobe", "Not used".into()),
-        Item::Wardrobe(lead) => ("Wardrobe", on_off(settings::wardrobe(lead) != Wardrobe::Off)),
+        Item::Wardrobe(lead) if settings::body_theirs(lead) && settings::own_body() && !settings::supports_live(lead) => ("Wardrobe", "Not used".into()),
+        Item::Wardrobe(lead) => (if settings::supports_live(lead) { "Live Wardrobe" } else { "Wardrobe" }, on_off(settings::wardrobe(lead) != Wardrobe::Off)),
         Item::Moves(lead) => (
             "Moves",
             match settings::moves(lead) {
@@ -325,6 +335,8 @@ fn item_text(item: Item) -> (&'static str, String) {
         Item::Mod => ("Mod", on_off(!settings::restore())),
         Item::Voice(lead) => ("Voice", on_off(settings::voice(lead))),
         Item::MenuKey => ("Menu key", if CAPTURE.load(Relaxed) { "Press a key...".into() } else { settings::menu_key_name() }),
+        Item::RestoreLook => ("Restore Last Look", crate::live_swap::look_label().into()),
+        Item::LiveSwap => ("Live Model Swap", crate::live_swap::label().into()),
         Item::OwnBody => ("Own body", on_off(settings::own_body())),
     }
 }
@@ -333,12 +345,15 @@ fn item_text(item: Item) -> (&'static str, String) {
 fn item_help(item: Item) -> String {
     match item {
         Item::Plays(lead) => format!("Who {} looks like, everywhere in the game", lead_name(lead)),
+        Item::Outfit(lead) if cfg!(feature="bodymix") && settings::supports_live(lead)
+            && settings::native_wardrobe() && settings::wardrobe(lead)!=Wardrobe::Off =>
+            "Choose a native preset in free roam; Live Wardrobe stays on".into(),
         Item::Outfit(lead) => match outfits(lead) {
             0 => format!("One of {}'s own outfits", short_name(lead)),
             n => format!("One of {}'s own {n} outfits", short_name(lead)),
         },
         Item::Wardrobe(lead) => {
-            if settings::body_theirs(lead) && settings::own_body() {
+            if settings::body_theirs(lead) && settings::own_body() && !settings::supports_live(lead) {
                 "Not used while Own body is on (last row)".into()
             } else if settings::wardrobe(lead) == Wardrobe::Off {
                 format!("{} stays in the outfit above", short_name(lead))
@@ -358,7 +373,9 @@ fn item_help(item: Item) -> String {
                 "The game's own one stays as they are".into()
             }
         }
-        Item::OwnBody => "Characters use their own skeleton: no wardrobe, partner scenes may break; after a load".into(),
+        Item::RestoreLook => if crate::live_swap::look_ready() { "Press Right on foot to restore the previous verified outfit for this character and preset." } else { "Requires a compatible ViceHook wardrobe SDK." }.into(),
+        Item::LiveSwap => "Pick Mandy/Vicki, close menu and stand still on dry ground. Right: manual retry. Left: cancel.".into(),
+        Item::OwnBody => "Own skeleton after loading. Mandy and Vicki support Live Wardrobe. Partner scenes may break.".into(),
         Item::Mod => if settings::restore() { "Lucia and Jason are as the game has them" } else { "On" }.into(),
         // A separate voice mod beside this DLL keeps the built-in voice off, whatever the toggle says.
         Item::Voice(lead) => match crate::voice::separate_files() {
@@ -401,11 +418,13 @@ fn voice_help(lead: &str, who: &str, on: bool, mod_off: bool) -> String {
 fn change(item: Item, step: i32) {
     match item {
         Item::Plays(lead) => {
+            if !crate::live_swap::can_pick(lead){return}
             // The lead and the main cast only; from anyone else, to the lead.
             let n = settings::quick(lead) as i32;
             let at = settings::character_index(lead) as i32;
             let to = if at >= n { 0 } else { (at + step).rem_euclid(n) };
             settings::set_character(lead, to as usize);
+            crate::live_swap::picked(lead);
             crate::log(&format!("menu: {} plays as {}", lead_name(lead), settings::character(lead).name));
         }
         Item::Outfit(lead) => {
@@ -419,7 +438,7 @@ fn change(item: Item, step: i32) {
             crate::log(&format!("menu: {}'s look {look}", lead_name(lead)));
         }
         // It does nothing on a character's own body: the setting stays as it was.
-        Item::Wardrobe(lead) if settings::body_theirs(lead) && settings::own_body() => {}
+        Item::Wardrobe(lead) if settings::body_theirs(lead) && settings::own_body() && !settings::supports_live(lead) => {}
         Item::Wardrobe(lead) => {
             // Lucia's ON is what was AUTO: the wardrobe's things go on, an outfit the game makes
             // for Lucia herself does not.
@@ -440,6 +459,8 @@ fn change(item: Item, step: i32) {
             settings::set_restore(!settings::restore());
             crate::log(&format!("menu: mod {}", if settings::restore() { "OFF" } else { "ON" }));
         }
+        Item::RestoreLook => { if step > 0 { crate::live_swap::restore_look(); } }
+        Item::LiveSwap => { crate::live_swap::request(step < 0); }
         Item::OwnBody => {
             settings::set_own_body(!settings::own_body());
             crate::log(&format!("menu: characters' own bodies (very experimental) {}", if settings::own_body() { "ON" } else { "OFF" }));
@@ -1174,6 +1195,7 @@ pub fn run() {
     // How long each arrow (key or D-pad) has been held, in frames: a held one moves on.
     let mut held = [0u32; 4];
     let mut pad_before: u16 = 0;
+    let mut last_swap_label = crate::live_swap::label();
     let mut shown = false;
     let mut frame = 0u64;
     let mut wheel_hook: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -1240,6 +1262,12 @@ pub fn run() {
         let key_is_pickers = picking() && more.contains(&settings::menu_key());
         let toggle = (pressed[0] && !key_is_pickers) || pad_toggle;
         let mut dirty = false;
+        let swap_label = crate::live_swap::label();
+        if swap_label != last_swap_label {
+            crate::log(&format!("BodyMix Lite 2.7.5: Live Model Swap status {last_swap_label} -> {swap_label}"));
+            last_swap_label = swap_label;
+            dirty = true;
+        }
         // The characters' pictures come in one after another.
         let now = pics::ready();
         if now != pictures {
@@ -1299,6 +1327,8 @@ pub fn run() {
             OPEN.store(open, Relaxed);
             if open {
                 pics::start();
+                crate::wears::portrait_probe("menu opened");
+                crate::log(&format!("BodyMix Lite 2.7.6: {} menu opened, lead={}, Live Model Swap={}", settings::menu_key_name(), settings::character(0).id, crate::live_swap::label()));
             } else {
                 // The menu has been seen once with the note that its key moved from F5.
                 settings::menu_key_notice_seen();
@@ -1363,8 +1393,11 @@ pub fn run() {
             }
             if pressed[5] || pad_on(XINPUT_GAMEPAD_A) {
                 if let Some((_, i)) = chosen_of(&groups, PICK_AT.load(Relaxed)) {
+                    if crate::live_swap::can_pick(lead){
                     settings::set_character(lead, i);
+                    crate::live_swap::picked(lead);
                     crate::log(&format!("menu: {} plays as {} (picked from the grid)", lead_name(lead), settings::character(lead).name));
+                    }
                 }
                 PICK.store(0, Relaxed);
                 dirty = true;

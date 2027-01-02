@@ -131,6 +131,10 @@ static FEMALE_WARDROBE: AtomicBool = AtomicBool::new(false);
 pub fn lead_key() -> bool {
     LEAD_KEY.load(Relaxed)
 }
+static NATIVE_WARDROBE: AtomicBool=AtomicBool::new(true);
+pub fn native_wardrobe()->bool{NATIVE_WARDROBE.load(Relaxed)}
+static NATIVE_LOCOMOTION: AtomicBool=AtomicBool::new(true);
+pub fn native_locomotion()->bool{NATIVE_LOCOMOTION.load(Relaxed)}
 /// TEST 22: whose moves (the brawling style) a lead built from a character's model gets:
 /// 0 the lead's own, 1 the other lead's, 2 the character's own. See `wears::body_lend`.
 static MOVES: [AtomicU8; LEADS] = [AtomicU8::new(0), AtomicU8::new(0)];
@@ -432,6 +436,11 @@ pub fn female_body(lead: usize) -> bool {
 pub fn female_wardrobe(lead: usize) -> bool {
     FEMALE_WARDROBE.load(Relaxed) && female_body(lead) && !own_body() && wardrobe(lead) != Wardrobe::Off
 }
+
+/// Live wardrobe is limited to supported Lucia replacements.
+pub fn supports_live(index: usize) -> bool {
+    index == 0 && body_theirs(0) && matches!(character(0).id, "mandy" | "vicki")
+}
 /// Both leads start as themselves; a character is chosen in the menu.
 static CHARACTER: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 static LOOK: [AtomicUsize; LEADS] = [AtomicUsize::new(0), AtomicUsize::new(0)];
@@ -582,6 +591,8 @@ const HEAD: &str = "\
 ; lead_key: on (default): a character on Lucia's or Jason's own body (body: theirs, or a woman as Jason) also counts as that lead in the game's couple checks (kiss, hug, scenes with the partner); off: only the identity and moves are lent; shows after a load.
 ; female_body: on (default): a woman played as Jason stands on her own body (as body: theirs); off: she wears her look on Jason's body; shows after a load.
 ; female_wardrobe: off (default), or on (TEST: the game's wardrobe and shops give her Lucia's clothes; looked wrong on 2026-12-28).
+; native_wardrobe: on (default): BodyMix native Lucia wardrobe/save authority for Mandy/Vicki in Lucia's place with characters_own_body; off uses legacy BodyMix automatic restores. Restart after changing.
+; native_locomotion: on (default) or off: BodyMix native walking, moods, wading and stairs for Mandy/Vicki in Lucia's place with Lucia moves. Off reverts to Lucia movement.
 ; lucia_recent, jason_recent: the characters last picked, kept by the mod for the picker.
 ; lucia_was_swapped, jason_was_swapped: kept by the mod (yes once that lead has played as someone else: only then is their own look given back).
 ; instant_wardrobe: on (default), store, reset or off: what the mod does right after a switch in the menu so the wardrobe, shops and body armour work without a save and load (a word it does not know counts as off).
@@ -596,7 +607,7 @@ pub fn file() -> Option<PathBuf> {
 fn text_now() -> String {
     let head: String = HEAD.lines().map(|l| format!("{l}\r\n")).collect();
     format!(
-        "{head}mod = {}\r\nlucia_voice = {}\r\njason_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nlucia_walk = {}\r\njason_walk = {}\r\nmenu_key = {}\r\nmenu_key_migrated = yes\r\ncharacters_own_body = {}\r\nfemale_body = {}\r\nlead_key = {}\r\nfemale_wardrobe = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\n",
+        "{head}mod = {}\r\nlucia_voice = {}\r\njason_voice = {}\r\nlucia = {}\r\nlucia_look = {}\r\nwardrobe = {}\r\njason = {}\r\njason_look = {}\r\njason_wardrobe = {}\r\nswap_places = {}\r\nlucia_was_swapped = {}\r\njason_was_swapped = {}\r\nlucia_moves = {}\r\njason_moves = {}\r\nlucia_walk = {}\r\njason_walk = {}\r\nmenu_key = {}\r\nmenu_key_migrated = yes\r\ncharacters_own_body = {}\r\nfemale_body = {}\r\nlead_key = {}\r\nfemale_wardrobe = {}\r\nnative_locomotion = {}\r\nnative_wardrobe = {}\r\ngame_dir = {}\r\nlend_extra = {}\r\nlucia_recent = {}\r\njason_recent = {}\r\ninstant_wardrobe = {}\r\nwardrobe_profiles = {}\r\nprofile_dress = {}\r\n",
         if restore() { "off" } else { "on" },
         if voice(0) { "on" } else { "off" },
         if voice(1) { "on" } else { "off" },
@@ -618,6 +629,8 @@ fn text_now() -> String {
         if FEMALE_BODY.load(Relaxed) { "on" } else { "off" },
         if LEAD_KEY.load(Relaxed) { "on" } else { "off" },
         if FEMALE_WARDROBE.load(Relaxed) { "on" } else { "off" },
+        if native_locomotion() { "on" } else { "off" },
+        if native_wardrobe() { "on" } else { "off" },
         game_dir(),
         lend_extra_text(),
         recent_text(0),
@@ -746,6 +759,8 @@ fn apply(text: &str) -> bool {
             "female_wardrobe" => FEMALE_WARDROBE.store(matches!(v.as_str(), "on" | "1"), Relaxed),
             "lead_key" => LEAD_KEY.store(!matches!(v.as_str(), "off" | "0"), Relaxed),
             "characters_own_body" => OWN_BODY.store(matches!(v.as_str(), "on" | "1"), Relaxed),
+            "native_locomotion" => NATIVE_LOCOMOTION.store(!matches!(v.as_str(),"off"|"0"),Relaxed),
+            "native_wardrobe" => NATIVE_WARDROBE.store(!matches!(v.as_str(),"off"|"0"),Relaxed),
             "lend_extra" => {
                 let list: Vec<usize> = v.split(',').filter_map(|x| usize::from_str_radix(x.trim().trim_start_matches("0x").trim_start_matches('+'), 16).ok()).collect();
                 if let Ok(mut e) = LEND_EXTRA.lock() {
@@ -850,7 +865,12 @@ fn apply(text: &str) -> bool {
 pub fn set_look(lead: usize, n: usize) {
     let _held = FILE.lock().unwrap_or_else(|e| e.into_inner());
     LOOK[lead].store(n.min(63), Relaxed);
-    WARDROBE[lead].store(0, Relaxed);
+    // BodyMix: an explicit numbered own-body preset is a one-shot dress, not a switch away from
+    // the native wardrobe (only with the bodymix feature, Lucia's slot, Mandy or Vicki).
+    if !(cfg!(feature="bodymix") && native_wardrobe() && supports_live(lead)
+        && wardrobe(lead)!=Wardrobe::Off && n<crate::wears::looks(lead)) {
+        WARDROBE[lead].store(0, Relaxed);
+    }
     save();
 }
 
@@ -952,6 +972,8 @@ mod tests {
     #[test]
     fn the_game_folder_is_read_as_written_and_kept() {
         let _one = F5_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(key_name(DEFAULT_MENU_KEY), "PageUp");
+        assert_eq!(parse_menu_key("F5"), Some(0x74));
         let dir = std::env::temp_dir().join(format!("pswap-test-{}-ini", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         crate::SELF_PATH.set(dir.join("protagonist-swap.dll")).unwrap();
@@ -971,12 +993,12 @@ mod tests {
         assert!(!key_choosable(0x74));
         std::fs::write(&ini, "mod = on\r\nmenu_key = F5 ; the old default\r\n").unwrap();
         reload();
-        assert_eq!(menu_key_name(), "PageUp");
+        assert_eq!(menu_key_name(), key_name(DEFAULT_MENU_KEY));
         assert!(menu_key_notice());
         let written = std::fs::read_to_string(&ini).unwrap();
-        assert!(written.contains("\r\nmenu_key = PageUp\r\nmenu_key_migrated = yes\r\n"), "{written}");
+        assert!(written.contains(&format!("\r\nmenu_key = {}\r\nmenu_key_migrated = yes\r\n", key_name(DEFAULT_MENU_KEY))), "{written}");
         reload();
-        assert_eq!(menu_key_name(), "PageUp");
+        assert_eq!(menu_key_name(), key_name(DEFAULT_MENU_KEY));
         // From then on F5 is a key like any other: picked in the menu, or written by hand.
         assert!(key_choosable(0x74));
         set_menu_key(0x74);
@@ -996,17 +1018,25 @@ mod tests {
         reload();
         assert_eq!(game_dir(), "C:\\My Games; Old\\GTA");
         // A name with an accent, saved in Windows' own code page: every line still counts.
-        std::fs::write(&ini, b"menu_key = F9\r\ngame_dir = D:\\Jeux vid\xE9o\\GTA\r\nswap_places = on\r\n").unwrap();
+        // Use actual local bytes on Chinese Windows. E9 6F is one double-byte
+        // character in CP936, so a Western fixture cannot test that code page.
+        let (name, expected): (&[u8], &str) = match unsafe { windows_sys::Win32::Globalization::GetACP() } {
+            936 => (b"\xD3\xCE\xCF\xB7", "\u{6e38}\u{620f}"),
+            1252 => (b"Jeux vid\xE9o", "Jeux vid\u{e9}o"),
+            _ => ("Jeux vid\u{e9}o".as_bytes(), "Jeux vid\u{e9}o"),
+        };
+        let bytes = [b"menu_key = F9\r\ngame_dir = D:\\".as_slice(), name, b"\\GTA\r\nswap_places = on\r\n"].concat();
+        std::fs::write(&ini, bytes).unwrap();
         reload();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert!(game_dir().starts_with("D:\\Jeux vid") && game_dir().ends_with("o\\GTA"), "{}", game_dir());
+        assert_eq!(game_dir(), format!("D:\\{expected}\\GTA"));
         assert_eq!((menu_key_name().as_str(), swap_places()), ("F9", true));
         PLACES.store(false, Relaxed);
         MENU_KEY.store(DEFAULT_MENU_KEY, Relaxed);
     }
 
     #[test]
-    fn the_old_default_f5_is_read_as_page_up() {
+    fn the_old_default_f5_is_read_as_new_default() {
         let _one = F5_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         MENU_KEY_MOVED_SAID.store(false, Relaxed);
         assert_eq!(key_name(DEFAULT_MENU_KEY), "PageUp");
@@ -1026,7 +1056,8 @@ mod tests {
         assert_eq!(menu_key_from_file("nonsense", false), (DEFAULT_MENU_KEY, false));
         // PageUp as the file has it (written by key_name) reads back as PageUp.
         assert_eq!(menu_key_from_file(&key_name(DEFAULT_MENU_KEY), false), (DEFAULT_MENU_KEY, false));
-        assert_eq!(menu_key_from_file("pageup", false), (DEFAULT_MENU_KEY, false));
+        assert_eq!(menu_key_from_file("pageup", false), (0x21, false));
+        assert_eq!(menu_key_from_file("pagedown", false), (0x22, false));
         assert_eq!(menu_key_from_file("insert", false), (0x2D, false));
         assert!(key_choosable(0x21) && key_choosable(0x2D) && key_choosable(0x77));
     }

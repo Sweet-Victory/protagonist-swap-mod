@@ -1,7 +1,7 @@
 //! The Protagonist Swap mod, a standalone DLL (grown out of the Vicky mod): it loads into the
 //! runtime (Darner, larp/CNF, VODKA, Hustler or Tequila), finds the game's image in memory, places its hooks ("a lead
 //! wears", `wears`), reads its settings from `protagonist-swap.ini` (`settings`), and has a
-//! menu on Page Up (`ui`, with `iat` hiding its keys from the game while it is open, `grid` for the
+//! menu on the configured key (`ui`, with `iat` hiding its keys from the game while it is open, `grid` for the
 //! picker's layout, and `pics`, `ttdb` and `bc7` for the characters' pictures). `datapatch`
 //! (the Vicky mod's two outfit-data changes in memory) is kept but not used.
 //!
@@ -31,6 +31,10 @@ mod registry;
 mod roster;
 mod settings;
 mod ttdb;
+mod live_swap;
+mod motion;
+#[cfg(all(feature="bodymix",not(test)))]
+mod integrated;
 mod ui;
 /// PRIVATE build: vicki-voice built in (Vicki's own voice on Lucia's lines while she plays as Vicki).
 mod voice;
@@ -277,6 +281,8 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         host.display(),
         GetCurrentProcessId()
     ));
+    #[cfg(feature="bodymix")]
+    log("BodyMix Lite 2.7.8.10 Native Wardrobe + Clean Body + Live Preset + early native scene handoff");
     // One line that says where this runs and which game folder the voice will use.
     let (game_dir, game_dir_from) = voice::game_dir_for_log();
     log(&format!(
@@ -438,9 +444,11 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
     // memory took over a minute and changed only copies the game does not dress her from (seen
     // on 2026-12-05); look 14's plain skin comes as its own look 15, by the game's composer, in
     // a later version.
-    // The menu (Page Up by default), with the menu's keys hidden from the game while it is open.
+    // The menu (configured key), with the menu's keys hidden from the game while it is open.
     if installed {
         log(&iat::install());
+        #[cfg(all(feature="bodymix",not(test)))]
+        std::thread::spawn(integrated::start);
         std::thread::spawn(ui::run);
     }
 
@@ -453,6 +461,7 @@ unsafe extern "system" fn worker(_: *mut c_void) -> u32 {
         wears::body_give_back(None, true);
         // Alpha 2.4 test: the wardrobe profiles are read in once and written here, off the game's thread.
         profile::worker_tick();
+        if installed { motion::step(); }
         std::thread::sleep(Duration::from_secs(1));
     }
 }
@@ -503,6 +512,36 @@ unsafe fn find_game(tried: &[usize], skipped: &mut Vec<usize>) -> Option<(usize,
         addr = next;
     }
     None
+}
+
+// The locally verified LMB v0.9.1 conversion preserves title timestamp and RVAs,
+// but extends SizeOfImage. Accept only the direct executable, never arbitrary
+// memory views, and keep the normal executable/prologue/call checks.
+const LMB_NATIVE_SIZE: u32 = 0x0B54_5000;
+fn verified_lmb_header(h: &[u8]) -> bool {
+    let u16_at = |o: usize| -> Option<u16> { Some(u16::from_le_bytes(h.get(o..o+2)?.try_into().ok()?)) };
+    let u32_at = |o: usize| -> Option<u32> { Some(u32::from_le_bytes(h.get(o..o+4)?.try_into().ok()?)) };
+    let Some(pe) = u32_at(0x3c).filter(|&p|p < 0x800).map(|p|p as usize) else {return false};
+    if h.get(..2)!=Some(b"MZ") || h.get(pe..pe+4)!=Some(b"PE\0\0")
+        || u16_at(pe+4)!=Some(GAME_MACHINE) || u32_at(pe+8)!=Some(GAME_TIMESTAMP)
+        || u16_at(pe+24)!=Some(0x20b) || u32_at(pe+24+56)!=Some(LMB_NATIVE_SIZE) {return false;}
+    let Some(count)=u16_at(pe+6).filter(|&n|n == 15) else{return false};
+    let Some(opt)=u16_at(pe+20) else{return false};
+    let start=pe+24+usize::from(opt);
+    let has=|name:&[u8],rva:u32,exec:bool| (0..usize::from(count)).any(|i|{
+        let o=start+i*40;
+        h.get(o..o+8)==Some(name) && u32_at(o+12)==Some(rva)
+        && u32_at(o+36).is_some_and(|c|(c&0x2000_0000!=0)==exec)
+    });
+    has(b".nvi\0\0\0\0",0x0B0F6000,true) && has(b".nvid\0\0\0",0x0B0EE000,false)
+}
+pub(crate) fn lmb_native_image(base: usize) -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    if base==0 || base!=unsafe{GetModuleHandleW(std::ptr::null())} as usize {return false;}
+    let hal:Vec<u16>="larp_hal.dll".encode_utf16().chain([0]).collect();
+    if unsafe{GetModuleHandleW(hal.as_ptr())}.is_null(){return false;}
+    let mut h=[0u8;4096];
+    mem::bytes(base,&mut h)&&verified_lmb_header(&h)
 }
 
 /// The base the swap's hooks went in at (0 until then). The voice takes it, so both halves use
@@ -557,6 +596,7 @@ fn mem_type_name(ty: u32) -> &'static str {
 }
 
 unsafe fn is_game_header(process: *mut c_void, base: usize) -> bool {
+    if lmb_native_image(base) {return true;}
     let mut h = [0u8; 0x400];
     let mut read = 0usize;
     if ReadProcessMemory(process, base as *const c_void, h.as_mut_ptr().cast(), h.len(), &mut read) == 0
@@ -640,5 +680,42 @@ mod host_kind_tests {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         assert_eq!(import_host(), unsafe { GetModuleHandleW(std::ptr::null()) as usize });
         assert_eq!(PC_PROGRAM_SYSTEMS, ["hustler_game.dll", "tequila_native.dll", "darner_native.dll"]);
+    }
+}
+
+#[cfg(test)]
+mod mapping_tests {
+    use super::*;
+    #[test]
+    fn lmb_native_header_requires_exact_layout() {
+        let mut h=[0u8;4096];
+        let pe=0x80usize;
+        h[..2].copy_from_slice(b"MZ");
+        h[0x3c..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        h[pe..pe+4].copy_from_slice(b"PE\0\0");
+        h[pe+4..pe+6].copy_from_slice(&GAME_MACHINE.to_le_bytes());
+        h[pe+6..pe+8].copy_from_slice(&15u16.to_le_bytes());
+        h[pe+8..pe+12].copy_from_slice(&GAME_TIMESTAMP.to_le_bytes());
+        h[pe+20..pe+22].copy_from_slice(&240u16.to_le_bytes());
+        h[pe+24..pe+26].copy_from_slice(&0x20bu16.to_le_bytes());
+        h[pe+80..pe+84].copy_from_slice(&LMB_NATIVE_SIZE.to_le_bytes());
+        let first=pe+24+240;
+        h[first..first+8].copy_from_slice(b".nvi\0\0\0\0");
+        h[first+12..first+16].copy_from_slice(&0x0b0f6000u32.to_le_bytes());
+        h[first+36..first+40].copy_from_slice(&0x20000000u32.to_le_bytes());
+        let second=first+40;
+        h[second..second+8].copy_from_slice(b".nvid\0\0\0");
+        h[second+12..second+16].copy_from_slice(&0x0b0ee000u32.to_le_bytes());
+        assert!(verified_lmb_header(&h));
+        h[second+12]^=1;
+        assert!(!verified_lmb_header(&h));
+        h[second+12]^=1;
+        h[pe+80]^=1;
+        assert!(!verified_lmb_header(&h));
+        if let Ok(path)=std::env::var("BODYMIX_LMB_NATIVE_EXE") {
+            use std::io::Read;
+            std::fs::File::open(path).unwrap().read_exact(&mut h).unwrap();
+            assert!(verified_lmb_header(&h),"locally converted Native executable");
+        }
     }
 }

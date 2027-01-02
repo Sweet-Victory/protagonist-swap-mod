@@ -7,7 +7,6 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
 
 static REAL_ASYNC: AtomicUsize = AtomicUsize::new(0);
@@ -17,7 +16,7 @@ static REAL_RAW: AtomicUsize = AtomicUsize::new(0);
 /// The keys the menu uses; hidden from the game while it is open. While its picker is open a
 /// name is typed into its search, so every key is the menu's then (or typing "w" would walk).
 fn menu_key(vk: i32) -> bool {
-    // Arrows, Enter, and the menu key (Page Up unless the settings say otherwise).
+    // Arrows, Enter, and the menu key (the configured key unless the settings say otherwise).
     crate::ui::picking() || crate::ui::capturing() || matches!(vk, 0x25..=0x28 | 0x0D) || vk == i32::from(crate::settings::menu_key())
 }
 
